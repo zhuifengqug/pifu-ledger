@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist ledger card + coin dot -->
+    <path
+        android:fillColor="#F8FAFC"
+        android:pathData="M34,28 L74,28 C77.3,28 80,30.7 80,34 L80,74 C80,77.3 77.3,80 74,80 L34,80 C30.7,80 28,77.3 28,74 L28,34 C28,30.7 30.7,28 34,28 Z" />
+    <path
+        android:fillColor="#0F766E"
+        android:pathData="M36,41 L56,41 L56,46 L36,46 Z" />
+    <path
+        android:fillColor="#0F766E"
+        android:pathData="M36,52 L66,52 L66,57 L36,57 Z" />
+    <path
+        android:fillColor="#0F766E"
+        android:pathData="M36,63 L52,63 L52,68 L36,68 Z" />
+    <path
+        android:fillColor="#F59E0B"
+        android:pathData="M67,38 m-7,0 a7,7 0 1,0 14,0 a7,7 0 1,0 -14,0" />
+</vector>

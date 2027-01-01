@@ -1,0 +1,31 @@
+# Local build & IDE
+.idea/
+*.iml
+.gradle/
+local.properties
+android/local.properties
+android/**/build/
+android/.kotlin/
+
+# Release signing secrets (NEVER commit!)
+android/keystore/
+android/keystore.properties
+*.jks
+*.keystore
+
+# Python / Server
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+server/data/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+.env
+
+# OS
+.DS_Store
+Thumbs.db

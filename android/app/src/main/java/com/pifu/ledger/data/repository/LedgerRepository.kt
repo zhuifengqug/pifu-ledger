@@ -1,0 +1,759 @@
+package com.pifu.ledger.data.repository
+
+import com.pifu.ledger.data.local.AccountEntity
+import com.pifu.ledger.data.local.CategoryEntity
+import com.pifu.ledger.data.local.DefaultSeedData
+import com.pifu.ledger.data.local.PifuDatabase
+import com.pifu.ledger.data.local.PreferencesStore
+import com.pifu.ledger.data.local.RawEventEntity
+import com.pifu.ledger.data.local.RecurringBillEntity
+import com.pifu.ledger.data.local.RuleEntity
+import com.pifu.ledger.data.local.SavingsGoalEntity
+import com.pifu.ledger.data.local.TransactionEntity
+import com.pifu.ledger.data.local.toDomain
+import com.pifu.ledger.data.local.toEntity
+import com.pifu.ledger.domain.dedup.DedupDecision
+import com.pifu.ledger.domain.dedup.DedupEngine
+import com.pifu.ledger.domain.model.Account
+import com.pifu.ledger.domain.model.AccountType
+import com.pifu.ledger.domain.model.CaptureSource
+import com.pifu.ledger.domain.model.Category
+import com.pifu.ledger.domain.model.CategoryRule
+import com.pifu.ledger.domain.model.LedgerTransaction
+import com.pifu.ledger.domain.model.RawCaptureInput
+import com.pifu.ledger.domain.model.RecurringBill
+import com.pifu.ledger.domain.model.ReviewStatus
+import com.pifu.ledger.domain.model.SavingsGoal
+import com.pifu.ledger.domain.model.TransactionType
+import com.pifu.ledger.domain.parser.BillCsvImporter
+import com.pifu.ledger.domain.parser.CompositeBillParser
+import com.pifu.ledger.domain.parser.ParsedBill
+import com.pifu.ledger.domain.rules.RuleEngine
+import com.pifu.ledger.util.UuidV7
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.security.MessageDigest
+
+sealed interface IngestOutcome {
+    data object IgnoredNonFinancial : IngestOutcome
+    data class SkippedDuplicate(val existingTransactionId: String) : IngestOutcome
+    data class MergedCrossChannel(val transaction: LedgerTransaction) : IngestOutcome
+    data class Recorded(val transaction: LedgerTransaction, val categoryName: String) : IngestOutcome
+}
+
+data class CsvImportSummary(
+    val formatLabel: String,
+    val importedCount: Int,
+    val mergedCount: Int,
+    val duplicateCount: Int,
+    val skippedRows: Int
+)
+
+@Serializable
+data class LocalBackupSnapshot(
+    val schemaVersion: Int = 2,
+    val exportedAt: Long,
+    val monthlyBudgetCents: Long = 0L,
+    val accounts: List<BackupAccount> = emptyList(),
+    val categories: List<BackupCategory> = emptyList(),
+    val rules: List<BackupRule> = emptyList(),
+    val transactions: List<BackupTransaction> = emptyList(),
+    val recurringBills: List<BackupRecurringBill> = emptyList(),
+    val savingsGoals: List<BackupSavingsGoal> = emptyList()
+)
+
+@Serializable
+data class BackupAccount(
+    val id: String,
+    val name: String,
+    val type: String,
+    val cardLast4: String? = null,
+    val bankName: String? = null,
+    val initialBalanceCents: Long = 0L,
+    val creditLimitCents: Long = 0L,
+    val billingDay: Int? = null,
+    val repaymentDay: Int? = null,
+    val includeInNetWorth: Boolean = true,
+    val iconKey: String = "wallet",
+    val updatedAt: Long,
+    val deletedAt: Long? = null
+)
+
+@Serializable
+data class BackupCategory(
+    val id: String,
+    val name: String,
+    val type: String,
+    val iconKey: String,
+    val colorHex: Long,
+    val sortOrder: Int = 0,
+    val updatedAt: Long,
+    val deletedAt: Long? = null
+)
+
+@Serializable
+data class BackupRule(
+    val id: String,
+    val name: String,
+    val matchPattern: String,
+    val isRegex: Boolean = false,
+    val sourceFilter: String? = null,
+    val typeFilter: String? = null,
+    val minAmountCents: Long? = null,
+    val maxAmountCents: Long? = null,
+    val targetCategoryId: String,
+    val targetAccountId: String? = null,
+    val priority: Int = 10,
+    val enabled: Boolean = true,
+    val updatedAt: Long,
+    val deletedAt: Long? = null
+)
+
+@Serializable
+data class BackupTransaction(
+    val id: String,
+    val type: String,
+    val amountCents: Long,
+    val occurredAt: Long,
+    val merchant: String,
+    val note: String = "",
+    val categoryId: String? = null,
+    val accountId: String? = null,
+    val targetAccountId: String? = null,
+    val source: String,
+    val externalTxId: String? = null,
+    val cardLast4: String? = null,
+    val bankName: String? = null,
+    val reviewStatus: String,
+    val excludeFromStats: Boolean = false,
+    val isRefund: Boolean = false,
+    val refundOfTransactionId: String? = null,
+    val confidence: Float = 1.0f,
+    val rawSnippet: String = "",
+    val updatedAt: Long,
+    val deletedAt: Long? = null
+)
+
+@Serializable
+data class BackupRecurringBill(
+    val id: String,
+    val name: String,
+    val type: String,
+    val amountCents: Long,
+    val dayOfMonth: Int,
+    val categoryId: String? = null,
+    val accountId: String? = null,
+    val note: String = "",
+    val lastRecordedMonth: String? = null,
+    val enabled: Boolean = true,
+    val updatedAt: Long,
+    val deletedAt: Long? = null
+)
+
+@Serializable
+data class BackupSavingsGoal(
+    val id: String,
+    val name: String,
+    val targetAmountCents: Long,
+    val currentAmountCents: Long = 0L,
+    val deadlineDate: String? = null,
+    val iconKey: String = "savings",
+    val note: String = "",
+    val updatedAt: Long,
+    val deletedAt: Long? = null
+)
+
+class LedgerRepository(
+    private val db: PifuDatabase,
+    private val prefs: PreferencesStore,
+    private val parser: CompositeBillParser = CompositeBillParser(),
+    private val dedupEngine: DedupEngine = DedupEngine(),
+    private val ruleEngine: RuleEngine = RuleEngine(),
+    private val onLocalMutation: () -> Unit = {}
+) {
+    private val backupJson = Json {
+        ignoreUnknownKeys = true
+        prettyPrint = true
+        encodeDefaults = true
+    }
+
+    val confirmedTransactions: Flow<List<LedgerTransaction>> =
+        db.transactionDao().observeConfirmed().map { list -> list.map { it.toDomain() } }
+
+    val pendingReviewTransactions: Flow<List<LedgerTransaction>> =
+        db.transactionDao().observePendingReview().map { list -> list.map { it.toDomain() } }
+
+    val pendingReviewCount: Flow<Int> = db.transactionDao().observePendingCount()
+    val dirtyCount: Flow<Int> = db.transactionDao().observeDirtyCount()
+    val accounts: Flow<List<Account>> = db.accountDao().observeActive().map { it.map { e -> e.toDomain() } }
+    val categories: Flow<List<Category>> = db.categoryDao().observeActive().map { it.map { e -> e.toDomain() } }
+    val rules: Flow<List<CategoryRule>> = db.ruleDao().observeActive().map { it.map { e -> e.toDomain() } }
+    val recurringBills: Flow<List<RecurringBill>> = db.recurringBillDao().observeActive().map { it.map { e -> e.toDomain() } }
+    val savingsGoals: Flow<List<SavingsGoal>> = db.savingsGoalDao().observeActive().map { it.map { e -> e.toDomain() } }
+
+    suspend fun ensureSeeded() {
+        val existingAccs = db.accountDao().getActive()
+        if (existingAccs.isEmpty()) {
+            db.accountDao().upsertAll(DefaultSeedData.defaultAccounts())
+        } else {
+            // Ensure Lingqiantong & Yu'ebao exist for upgraded users too
+            val existingIds = existingAccs.map { it.id }.toSet()
+            val missing = DefaultSeedData.defaultAccounts().filter { it.id !in existingIds && it.id in setOf("acc-lingqiantong", "acc-yuebao") }
+            if (missing.isNotEmpty()) db.accountDao().upsertAll(missing)
+        }
+        if (db.categoryDao().getActive().isEmpty()) {
+            db.categoryDao().upsertAll(DefaultSeedData.defaultCategories())
+        } else {
+            val catIds = db.categoryDao().getActive().map { it.id }.toSet()
+            val missing = DefaultSeedData.defaultCategories().filter { it.id !in catIds && it.id == "cat-adjust" }
+            if (missing.isNotEmpty()) db.categoryDao().upsertAll(missing)
+        }
+        if (db.ruleDao().getActive().isEmpty()) {
+            db.ruleDao().upsertAll(DefaultSeedData.defaultRules())
+        }
+    }
+
+    suspend fun ingestRawCapture(input: RawCaptureInput): IngestOutcome {
+        ensureSeeded()
+        val parsed = parser.parse(input) ?: return IngestOutcome.IgnoredNonFinancial
+        return ingestParsedBill(
+            parsed = parsed,
+            rawSource = input.source,
+            rawPackage = input.packageName,
+            rawSender = input.sender,
+            rawTitle = input.title,
+            rawContent = input.content,
+            receivedAt = input.receivedAt,
+            autoConfirmImport = false
+        )
+    }
+
+    suspend fun importCsvBytes(rawBytes: ByteArray): CsvImportSummary {
+        ensureSeeded()
+        val parsed = BillCsvImporter.parseCsvBytes(rawBytes)
+        var imported = 0
+        var merged = 0
+        var duplicates = 0
+        for (bill in parsed.bills) {
+            val outcome = ingestParsedBill(
+                parsed = bill,
+                rawSource = CaptureSource.IMPORT,
+                rawPackage = "csv_import",
+                rawSender = parsed.detectedFormat,
+                rawTitle = bill.merchant,
+                rawContent = "${bill.merchant} ${bill.note} ${bill.amountCents}",
+                receivedAt = bill.occurredAt,
+                autoConfirmImport = true
+            )
+            when (outcome) {
+                is IngestOutcome.Recorded -> imported++
+                is IngestOutcome.MergedCrossChannel -> merged++
+                is IngestOutcome.SkippedDuplicate -> duplicates++
+                IngestOutcome.IgnoredNonFinancial -> Unit
+            }
+        }
+        return CsvImportSummary(
+            formatLabel = parsed.detectedFormat,
+            importedCount = imported,
+            mergedCount = merged,
+            duplicateCount = duplicates,
+            skippedRows = parsed.skippedRows
+        )
+    }
+
+    private suspend fun ingestParsedBill(
+        parsed: ParsedBill,
+        rawSource: CaptureSource,
+        rawPackage: String,
+        rawSender: String,
+        rawTitle: String,
+        rawContent: String,
+        receivedAt: Long,
+        autoConfirmImport: Boolean
+    ): IngestOutcome {
+        val rawHash = sha256("${rawSource.name}|$rawPackage|$rawTitle|$rawContent|$receivedAt")
+        val rawEventId = UuidV7.generate(receivedAt)
+        val rawHashSeen = !autoConfirmImport &&
+            db.rawEventDao().countRecentByHash(rawHash, receivedAt - 10 * 60 * 1000L) > 0
+
+        val existingByExt = parsed.externalTxId?.let { extId ->
+            db.transactionDao().findByExternalId(parsed.source.name, extId)?.toDomain()
+        }
+        val windowStart = parsed.occurredAt - 10 * 60 * 1000L
+        val windowEnd = parsed.occurredAt + 10 * 60 * 1000L
+        val recentCandidates = db.transactionDao().getInTimeRange(windowStart, windowEnd).map { it.toDomain() }
+
+        when (val decision = dedupEngine.evaluate(parsed, rawHashSeen, existingByExt, recentCandidates)) {
+            is DedupDecision.SkipExact -> {
+                db.rawEventDao().insert(
+                    RawEventEntity(
+                        id = rawEventId,
+                        source = rawSource.name,
+                        packageName = rawPackage,
+                        sender = rawSender,
+                        title = rawTitle,
+                        content = rawContent,
+                        rawHash = rawHash,
+                        receivedAt = receivedAt,
+                        parseOutcome = "SKIP_EXACT",
+                        linkedTransactionId = decision.existingId
+                    )
+                )
+                return IngestOutcome.SkippedDuplicate(decision.existingId)
+            }
+
+            is DedupDecision.MergeIntoExisting -> {
+                val now = System.currentTimeMillis()
+                val accounts = ensureBankCardAccountIfNeeded(parsed, db.accountDao().getActive().map { it.toDomain() })
+                val upgradedAccountId = if (decision.preferNewAccountHint) {
+                    ruleEngine.resolveAccountId(parsed, accounts) ?: decision.existing.accountId
+                } else {
+                    decision.existing.accountId
+                }
+                val updated = decision.existing.copy(
+                    merchant = decision.mergedMerchant,
+                    cardLast4 = decision.mergedCardLast4,
+                    bankName = decision.mergedBankName,
+                    accountId = upgradedAccountId,
+                    note = decision.mergedNote,
+                    updatedAt = now
+                )
+                db.transactionDao().upsert(updated.toEntity(dirty = true))
+                db.rawEventDao().insert(
+                    RawEventEntity(
+                        id = rawEventId,
+                        source = rawSource.name,
+                        packageName = rawPackage,
+                        sender = rawSender,
+                        title = rawTitle,
+                        content = rawContent,
+                        rawHash = rawHash,
+                        receivedAt = receivedAt,
+                        parseOutcome = "MERGED_CROSS_CHANNEL",
+                        linkedTransactionId = updated.id
+                    )
+                )
+                onLocalMutation()
+                return IngestOutcome.MergedCrossChannel(updated)
+            }
+
+            DedupDecision.InsertNew -> {
+                val accounts = ensureBankCardAccountIfNeeded(parsed, db.accountDao().getActive().map { it.toDomain() })
+                val activeRules = db.ruleDao().getActive().map { it.toDomain() }
+                val activeCategories = db.categoryDao().getActive().map { it.toDomain() }
+                val fallbackCategoryId = when {
+                    parsed.isRefund -> "cat-refund"
+                    parsed.type == TransactionType.TRANSFER -> "cat-transfer"
+                    parsed.type == TransactionType.INCOME -> "cat-other-inc"
+                    else -> "cat-other-exp"
+                }.takeIf { id -> activeCategories.any { it.id == id } } ?: activeCategories.firstOrNull()?.id
+
+                val classification = ruleEngine.classify(
+                    bill = parsed,
+                    rawText = "$rawTitle $rawContent",
+                    rules = activeRules,
+                    accounts = accounts,
+                    fallbackCategoryId = fallbackCategoryId,
+                    autoRecordEnabled = autoConfirmImport || prefs.config.value.autoRecordEnabled
+                )
+
+                val refundTargetId = if (parsed.isRefund) {
+                    val thirtyDaysAgo = parsed.occurredAt - 30L * 24 * 60 * 60 * 1000
+                    val recent30d = db.transactionDao().getInTimeRange(thirtyDaysAgo, parsed.occurredAt).map { it.toDomain() }
+                    dedupEngine.findRefundTarget(parsed, recent30d)?.id
+                } else null
+
+                val now = System.currentTimeMillis()
+                val reviewStatus = if (autoConfirmImport) ReviewStatus.CONFIRMED else classification.reviewStatus
+                val tx = LedgerTransaction(
+                    id = UuidV7.generate(parsed.occurredAt),
+                    type = parsed.type,
+                    amountCents = parsed.amountCents,
+                    occurredAt = parsed.occurredAt,
+                    merchant = parsed.merchant,
+                    note = parsed.note,
+                    categoryId = classification.categoryId,
+                    accountId = classification.accountId,
+                    targetAccountId = classification.targetAccountId,
+                    source = parsed.source,
+                    externalTxId = parsed.externalTxId,
+                    cardLast4 = parsed.cardLast4,
+                    bankName = parsed.bankName,
+                    reviewStatus = reviewStatus,
+                    excludeFromStats = classification.excludeFromStats,
+                    isRefund = parsed.isRefund,
+                    refundOfTransactionId = refundTargetId,
+                    confidence = classification.confidence,
+                    rawEventId = rawEventId,
+                    rawSnippet = "$rawTitle $rawContent".trim().take(240),
+                    updatedAt = now
+                )
+                db.transactionDao().upsert(tx.toEntity(dirty = true))
+                db.rawEventDao().insert(
+                    RawEventEntity(
+                        id = rawEventId,
+                        source = rawSource.name,
+                        packageName = rawPackage,
+                        sender = rawSender,
+                        title = rawTitle,
+                        content = rawContent,
+                        rawHash = rawHash,
+                        receivedAt = receivedAt,
+                        parseOutcome = if (tx.reviewStatus == ReviewStatus.CONFIRMED) "AUTO_CONFIRMED" else "PENDING_REVIEW",
+                        linkedTransactionId = tx.id
+                    )
+                )
+                onLocalMutation()
+                val catName = activeCategories.firstOrNull { it.id == tx.categoryId }?.name ?: "未分类"
+                return IngestOutcome.Recorded(tx, catName)
+            }
+        }
+    }
+
+    private suspend fun ensureBankCardAccountIfNeeded(parsed: ParsedBill, existing: List<Account>): List<Account> {
+        val last4 = parsed.cardLast4 ?: return existing
+        if (existing.any { it.cardLast4 == last4 }) return existing
+        val now = System.currentTimeMillis()
+        val label = parsed.accountHint ?: "${parsed.bankName ?: "银行卡"}($last4)"
+        val accType = if (label.contains("信用")) AccountType.CREDIT_CARD else AccountType.DEBIT_CARD
+        val newEntity = AccountEntity(
+            id = "acc-card-$last4",
+            name = label,
+            type = accType.name,
+            cardLast4 = last4,
+            bankName = parsed.bankName,
+            initialBalanceCents = 0L,
+            iconKey = if (accType == AccountType.CREDIT_CARD) "credit_card" else "bank",
+            updatedAt = now,
+            dirty = true
+        )
+        db.accountDao().upsert(newEntity)
+        return existing + newEntity.toDomain()
+    }
+
+    suspend fun saveTransaction(tx: LedgerTransaction, learnRuleForMerchant: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val updated = tx.copy(updatedAt = now)
+        db.transactionDao().upsert(updated.toEntity(dirty = true))
+
+        if (learnRuleForMerchant && updated.merchant.length >= 2 && updated.categoryId != null) {
+            val existingRules = db.ruleDao().getActive()
+            val duplicateRule = existingRules.any {
+                it.matchPattern.equals(updated.merchant, ignoreCase = true) && it.targetCategoryId == updated.categoryId
+            }
+            if (!duplicateRule) {
+                db.ruleDao().upsert(
+                    RuleEntity(
+                        id = UuidV7.generate(now),
+                        name = "自动学习：${updated.merchant}",
+                        matchPattern = updated.merchant,
+                        isRegex = false,
+                        typeFilter = updated.type.name,
+                        targetCategoryId = updated.categoryId,
+                        targetAccountId = updated.accountId,
+                        priority = 50,
+                        enabled = true,
+                        updatedAt = now,
+                        dirty = true
+                    )
+                )
+            }
+        }
+        onLocalMutation()
+    }
+
+    /**
+     * One-tap wallet balance calibration: records an ADJUSTMENT transaction so the account matches
+     * the real-world balance immediately without affecting monthly expense/income charts.
+     */
+    suspend fun calibrateAccountBalance(accountId: String, currentComputedCents: Long, targetActualCents: Long) {
+        val delta = targetActualCents - currentComputedCents
+        if (delta == 0L) return
+        val now = System.currentTimeMillis()
+        val accName = db.accountDao().getById(accountId)?.name ?: "账户"
+        val tx = LedgerTransaction(
+            id = UuidV7.generate(now),
+            type = TransactionType.ADJUSTMENT,
+            amountCents = delta,
+            occurredAt = now,
+            merchant = "余额校准 · $accName",
+            note = "校准后余额 ¥${com.pifu.ledger.domain.model.MoneyFormat.formatPlainDecimal(targetActualCents)}",
+            categoryId = "cat-adjust",
+            accountId = accountId,
+            source = CaptureSource.MANUAL,
+            reviewStatus = ReviewStatus.CONFIRMED,
+            excludeFromStats = true,
+            updatedAt = now
+        )
+        db.transactionDao().upsert(tx.toEntity(dirty = true))
+        onLocalMutation()
+    }
+
+    /**
+     * Bi-directional transfer or debt repayment (e.g. Alipay -> Huabei, Debit Card -> Credit Card).
+     */
+    suspend fun createTransfer(
+        fromAccountId: String,
+        toAccountId: String,
+        amountCents: Long,
+        note: String = ""
+    ) {
+        if (fromAccountId == toAccountId || amountCents <= 0L) return
+        val now = System.currentTimeMillis()
+        val fromName = db.accountDao().getById(fromAccountId)?.name ?: "转出账户"
+        val toName = db.accountDao().getById(toAccountId)?.name ?: "转入账户"
+        val isRepay = toName.contains("花呗") || toName.contains("信用")
+        val title = if (isRepay) "$fromName 还 $toName" else "$fromName → $toName"
+        val tx = LedgerTransaction(
+            id = UuidV7.generate(now),
+            type = TransactionType.TRANSFER,
+            amountCents = amountCents,
+            occurredAt = now,
+            merchant = title,
+            note = note,
+            categoryId = "cat-transfer",
+            accountId = fromAccountId,
+            targetAccountId = toAccountId,
+            source = CaptureSource.MANUAL,
+            reviewStatus = ReviewStatus.CONFIRMED,
+            excludeFromStats = true,
+            updatedAt = now
+        )
+        db.transactionDao().upsert(tx.toEntity(dirty = true))
+        onLocalMutation()
+    }
+
+    suspend fun confirmReviewTransaction(
+        txId: String,
+        categoryId: String? = null,
+        accountId: String? = null,
+        learnRule: Boolean = false
+    ) {
+        val entity = db.transactionDao().getById(txId) ?: return
+        val domain = entity.toDomain().copy(
+            categoryId = categoryId ?: entity.categoryId,
+            accountId = accountId ?: entity.accountId,
+            reviewStatus = ReviewStatus.CONFIRMED,
+            confidence = 1.0f
+        )
+        saveTransaction(domain, learnRuleForMerchant = learnRule)
+    }
+
+    suspend fun ignoreTransaction(txId: String) {
+        val entity = db.transactionDao().getById(txId) ?: return
+        val now = System.currentTimeMillis()
+        db.transactionDao().upsert(
+            entity.copy(
+                reviewStatus = ReviewStatus.IGNORED.name,
+                deletedAt = now,
+                updatedAt = now,
+                dirty = true
+            )
+        )
+        onLocalMutation()
+    }
+
+    suspend fun softDeleteTransaction(txId: String) {
+        val entity = db.transactionDao().getById(txId) ?: return
+        val now = System.currentTimeMillis()
+        db.transactionDao().upsert(entity.copy(deletedAt = now, updatedAt = now, dirty = true))
+        onLocalMutation()
+    }
+
+    suspend fun getTransactionById(txId: String): LedgerTransaction? =
+        db.transactionDao().getById(txId)?.toDomain()
+
+    suspend fun saveRule(rule: CategoryRule) {
+        val now = System.currentTimeMillis()
+        db.ruleDao().upsert(rule.copy(updatedAt = now).toEntity(dirty = true))
+        onLocalMutation()
+    }
+
+    suspend fun deleteRule(ruleId: String) {
+        val entity = db.ruleDao().getById(ruleId) ?: return
+        val now = System.currentTimeMillis()
+        db.ruleDao().upsert(entity.copy(deletedAt = now, updatedAt = now, dirty = true))
+        onLocalMutation()
+    }
+
+    suspend fun saveAccount(account: Account) {
+        val now = System.currentTimeMillis()
+        db.accountDao().upsert(account.copy(updatedAt = now).toEntity(dirty = true))
+        onLocalMutation()
+    }
+
+    suspend fun deleteAccount(accountId: String) {
+        val entity = db.accountDao().getById(accountId) ?: return
+        val now = System.currentTimeMillis()
+        db.accountDao().upsert(entity.copy(deletedAt = now, updatedAt = now, dirty = true))
+        onLocalMutation()
+    }
+
+    // --- Recurring Bills / Subscriptions ---
+
+    suspend fun saveRecurringBill(bill: RecurringBill) {
+        val now = System.currentTimeMillis()
+        db.recurringBillDao().upsert(bill.copy(updatedAt = now).toEntity())
+    }
+
+    suspend fun deleteRecurringBill(billId: String) {
+        val entity = db.recurringBillDao().getById(billId) ?: return
+        val now = System.currentTimeMillis()
+        db.recurringBillDao().upsert(entity.copy(deletedAt = now, updatedAt = now))
+    }
+
+    suspend fun recordRecurringBillForMonth(billId: String, yearMonthStr: String) {
+        val bill = db.recurringBillDao().getById(billId)?.toDomain() ?: return
+        val now = System.currentTimeMillis()
+        val tx = LedgerTransaction(
+            id = UuidV7.generate(now),
+            type = bill.type,
+            amountCents = bill.amountCents,
+            occurredAt = now,
+            merchant = bill.name,
+            note = listOf("周期账单($yearMonthStr)", bill.note).filter { it.isNotBlank() }.joinToString(" · "),
+            categoryId = bill.categoryId,
+            accountId = bill.accountId,
+            source = CaptureSource.MANUAL,
+            reviewStatus = ReviewStatus.CONFIRMED,
+            updatedAt = now
+        )
+        db.transactionDao().upsert(tx.toEntity(dirty = true))
+        db.recurringBillDao().upsert(bill.copy(lastRecordedMonth = yearMonthStr, updatedAt = now).toEntity())
+        onLocalMutation()
+    }
+
+    // --- Savings Goals ---
+
+    suspend fun saveSavingsGoal(goal: SavingsGoal) {
+        val now = System.currentTimeMillis()
+        db.savingsGoalDao().upsert(goal.copy(updatedAt = now).toEntity())
+    }
+
+    suspend fun updateSavingsGoalAmount(goalId: String, deltaCents: Long) {
+        val goal = db.savingsGoalDao().getById(goalId)?.toDomain() ?: return
+        val now = System.currentTimeMillis()
+        val next = (goal.currentAmountCents + deltaCents).coerceAtLeast(0L)
+        db.savingsGoalDao().upsert(goal.copy(currentAmountCents = next, updatedAt = now).toEntity())
+    }
+
+    suspend fun deleteSavingsGoal(goalId: String) {
+        val entity = db.savingsGoalDao().getById(goalId) ?: return
+        val now = System.currentTimeMillis()
+        db.savingsGoalDao().upsert(entity.copy(deletedAt = now, updatedAt = now))
+    }
+
+    // --- Local Backup & Restore (SAF JSON) ---
+
+    suspend fun exportLocalBackupJson(): String {
+        val snapshot = LocalBackupSnapshot(
+            exportedAt = System.currentTimeMillis(),
+            monthlyBudgetCents = prefs.config.value.monthlyBudgetCents,
+            accounts = db.accountDao().getAll().map {
+                BackupAccount(
+                    it.id, it.name, it.type, it.cardLast4, it.bankName, it.initialBalanceCents,
+                    it.creditLimitCents, it.billingDay, it.repaymentDay, it.includeInNetWorth,
+                    it.iconKey, it.updatedAt, it.deletedAt
+                )
+            },
+            categories = db.categoryDao().getAll().map {
+                BackupCategory(it.id, it.name, it.type, it.iconKey, it.colorHex, it.sortOrder, it.updatedAt, it.deletedAt)
+            },
+            rules = db.ruleDao().getAll().map {
+                BackupRule(
+                    it.id, it.name, it.matchPattern, it.isRegex, it.sourceFilter, it.typeFilter,
+                    it.minAmountCents, it.maxAmountCents, it.targetCategoryId, it.targetAccountId,
+                    it.priority, it.enabled, it.updatedAt, it.deletedAt
+                )
+            },
+            transactions = db.transactionDao().getAll().map {
+                BackupTransaction(
+                    it.id, it.type, it.amountCents, it.occurredAt, it.merchant, it.note,
+                    it.categoryId, it.accountId, it.targetAccountId, it.source, it.externalTxId,
+                    it.cardLast4, it.bankName, it.reviewStatus, it.excludeFromStats, it.isRefund,
+                    it.refundOfTransactionId, it.confidence, it.rawSnippet, it.updatedAt, it.deletedAt
+                )
+            },
+            recurringBills = db.recurringBillDao().getActive().map {
+                BackupRecurringBill(
+                    it.id, it.name, it.type, it.amountCents, it.dayOfMonth, it.categoryId,
+                    it.accountId, it.note, it.lastRecordedMonth, it.enabled, it.updatedAt, it.deletedAt
+                )
+            },
+            savingsGoals = db.savingsGoalDao().getActive().map {
+                BackupSavingsGoal(
+                    it.id, it.name, it.targetAmountCents, it.currentAmountCents,
+                    it.deadlineDate, it.iconKey, it.note, it.updatedAt, it.deletedAt
+                )
+            }
+        )
+        return backupJson.encodeToString(snapshot)
+    }
+
+    suspend fun restoreLocalBackupJson(rawJson: String): Int {
+        val snap = backupJson.decodeFromString<LocalBackupSnapshot>(rawJson)
+        if (snap.monthlyBudgetCents > 0L) {
+            prefs.updateMonthlyBudget(snap.monthlyBudgetCents)
+        }
+        if (snap.accounts.isNotEmpty()) {
+            db.accountDao().upsertAll(snap.accounts.map {
+                AccountEntity(
+                    it.id, it.name, it.type, it.cardLast4, it.bankName, it.initialBalanceCents,
+                    it.creditLimitCents, it.billingDay, it.repaymentDay, it.includeInNetWorth,
+                    it.iconKey, it.updatedAt, it.deletedAt, dirty = true
+                )
+            })
+        }
+        if (snap.categories.isNotEmpty()) {
+            db.categoryDao().upsertAll(snap.categories.map {
+                CategoryEntity(it.id, it.name, it.type, it.iconKey, it.colorHex, it.sortOrder, it.updatedAt, it.deletedAt, dirty = true)
+            })
+        }
+        if (snap.rules.isNotEmpty()) {
+            db.ruleDao().upsertAll(snap.rules.map {
+                RuleEntity(
+                    it.id, it.name, it.matchPattern, it.isRegex, it.sourceFilter, it.typeFilter,
+                    it.minAmountCents, it.maxAmountCents, it.targetCategoryId, it.targetAccountId,
+                    false, it.priority, it.enabled, it.updatedAt, it.deletedAt, dirty = true
+                )
+            })
+        }
+        if (snap.transactions.isNotEmpty()) {
+            db.transactionDao().upsertAll(snap.transactions.map {
+                TransactionEntity(
+                    it.id, it.type, it.amountCents, it.occurredAt, it.merchant, it.note,
+                    it.categoryId, it.accountId, it.targetAccountId, it.source, it.externalTxId,
+                    it.cardLast4, it.bankName, it.reviewStatus, it.excludeFromStats, false,
+                    it.isRefund, it.refundOfTransactionId, it.confidence, null, it.rawSnippet,
+                    it.updatedAt, it.deletedAt, dirty = true
+                )
+            })
+        }
+        if (snap.recurringBills.isNotEmpty()) {
+            db.recurringBillDao().upsertAll(snap.recurringBills.map {
+                RecurringBillEntity(
+                    it.id, it.name, it.type, it.amountCents, it.dayOfMonth, it.categoryId,
+                    it.accountId, it.note, it.lastRecordedMonth, it.enabled, it.updatedAt, it.deletedAt
+                )
+            })
+        }
+        if (snap.savingsGoals.isNotEmpty()) {
+            db.savingsGoalDao().upsertAll(snap.savingsGoals.map {
+                SavingsGoalEntity(
+                    it.id, it.name, it.targetAmountCents, it.currentAmountCents,
+                    it.deadlineDate, it.iconKey, it.note, it.updatedAt, it.deletedAt
+                )
+            })
+        }
+        onLocalMutation()
+        return snap.transactions.size
+    }
+
+    private fun sha256(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+}

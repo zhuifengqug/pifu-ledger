@@ -1,0 +1,16 @@
+[Unit]
+Description=Pifu Ledger Sync Server (蚍蜉记账个人同步服务)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/pifu-ledger
+EnvironmentFile=/opt/pifu-ledger/.env
+ExecStart=/opt/pifu-ledger/.venv/bin/uvicorn app.main:app --host ${PIFU_HOST} --port ${PIFU_PORT}
+Restart=always
+RestartSec=3
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
