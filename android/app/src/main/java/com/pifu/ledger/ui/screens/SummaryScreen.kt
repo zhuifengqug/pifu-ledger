@@ -5,6 +5,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,10 +19,22 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -42,15 +56,21 @@ import com.pifu.ledger.ui.components.MoneyText
 import com.pifu.ledger.ui.theme.IncomeGreen
 import java.time.YearMonth
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SummaryScreen(
     selectedMonth: YearMonth,
     summary: MonthSummaryState,
     hideAmounts: Boolean,
+    aiQaLoading: Boolean,
+    aiQaAnswer: String?,
     onPrevMonth: () -> Unit,
     onNextMonth: () -> Unit,
-    onSetMonthlyBudget: (Long) -> Unit
+    onSetMonthlyBudget: (Long) -> Unit,
+    onAskAi: (String) -> Unit
 ) {
+    var questionInput by remember { mutableStateOf("") }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
@@ -64,10 +84,96 @@ fun SummaryScreen(
                 onPrevMonth = onPrevMonth,
                 onNextMonth = onNextMonth,
                 onClickBudget = {
-                    // Quick toggle or set default if zero; full dialog available on transactions tab
                     if (summary.monthlyBudgetCents == 0L) onSetMonthlyBudget(250000L)
                 }
             )
+        }
+
+        // Feature ④: AI Natural-Language Q&A & Monthly Checkup
+        item(key = "ai-qa") {
+            MinimalCard(contentPadding = 16.dp) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text("AI 问账与月度复盘", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf(
+                        "给我做一份本月花钱体检和省钱建议",
+                        "本月喝咖啡奶茶外卖一共花了多少？",
+                        "这个月比上个月多花在哪了？"
+                    ).forEach { q ->
+                        AssistChip(
+                            onClick = {
+                                questionInput = q
+                                onAskAi(q)
+                            },
+                            label = { Text(q.take(12) + if (q.length > 12) "…" else "", style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedTextField(
+                        value = questionInput,
+                        onValueChange = { questionInput = it },
+                        placeholder = { Text("随便问账单，如：本月饮食占比高吗") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(
+                        onClick = {
+                            if (questionInput.isNotBlank()) onAskAi(questionInput)
+                        },
+                        enabled = !aiQaLoading && questionInput.isNotBlank()
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = "提问",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                if (aiQaLoading) {
+                    Spacer(Modifier.height(10.dp))
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                    )
+                } else if (!aiQaAnswer.isNullOrBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = aiQaAnswer,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            }
         }
 
         // Category breakdown with minimalist thin-stroke donut

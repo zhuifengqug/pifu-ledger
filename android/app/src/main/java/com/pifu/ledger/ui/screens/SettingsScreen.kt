@@ -83,6 +83,9 @@ fun SettingsScreen(
     onExportBackup: (android.net.Uri) -> Unit,
     onRestoreBackup: (android.net.Uri) -> Unit,
     onImportCsv: (android.net.Uri) -> Unit,
+    onPickScreenshotOcr: (android.net.Uri) -> Unit,
+    onSaveAiConfig: (String, String, String, Boolean) -> Unit,
+    onTestAiConnection: () -> Unit,
     onSaveServerConfig: (String, String) -> Unit,
     onTestConnection: () -> Unit,
     onSyncNow: () -> Unit,
@@ -104,6 +107,10 @@ fun SettingsScreen(
     var githubRepo by remember(syncConfig.githubUpdateRepo) { mutableStateOf(syncConfig.githubUpdateRepo) }
     var useChinaMirror by remember(syncConfig.useChinaMirror) { mutableStateOf(syncConfig.useChinaMirror) }
     var customUpdateUrl by remember(syncConfig.customUpdateUrl) { mutableStateOf(syncConfig.customUpdateUrl) }
+    var aiBaseUrl by remember(syncConfig.aiBaseUrl) { mutableStateOf(syncConfig.aiBaseUrl) }
+    var aiApiKey by remember(syncConfig.aiApiKey) { mutableStateOf(syncConfig.aiApiKey) }
+    var aiModel by remember(syncConfig.aiModel) { mutableStateOf(syncConfig.aiModel) }
+    var aiAutoFallback by remember(syncConfig.aiAutoClassifyFallback) { mutableStateOf(syncConfig.aiAutoClassifyFallback) }
     var serverUrl by remember(syncConfig.serverUrl) { mutableStateOf(syncConfig.serverUrl) }
     var apiToken by remember(syncConfig.apiToken) { mutableStateOf(syncConfig.apiToken) }
 
@@ -126,6 +133,10 @@ fun SettingsScreen(
     val importCsvLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> if (uri != null) onImportCsv(uri) }
+
+    val screenshotLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri -> if (uri != null) onPickScreenshotOcr(uri) }
 
     val catMap = remember(categories) { categories.associateBy { it.id } }
 
@@ -224,13 +235,114 @@ fun SettingsScreen(
             }
         }
 
+        // 1.5 AI Assistant Config (② Auto-Classify Fallback / ③ Screenshot OCR+AI / ④ Natural-Language Q&A)
+        item(key = "ai-config") {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                SectionHeader("AI 智能助手（自动分类 / 截图识账 / 问账复盘）")
+                MinimalCard(contentPadding = 16.dp) {
+                    Text(
+                        "仅存于手机本地，发送前自动脱敏卡号与余额。留空 Key 时完全静默不打扰。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FilterChip(
+                            selected = aiBaseUrl.contains("api-a6api.asia"),
+                            onClick = {
+                                aiBaseUrl = "https://api-a6api.asia"
+                                aiModel = "deepseek-v4.1-flash-1214"
+                            },
+                            label = { Text("A6API (ds1214)") }
+                        )
+                        FilterChip(
+                            selected = aiBaseUrl.contains("api.deepseek.com"),
+                            onClick = {
+                                aiBaseUrl = "https://api.deepseek.com"
+                                aiModel = "deepseek-chat"
+                            },
+                            label = { Text("DeepSeek 官方") }
+                        )
+                        FilterChip(
+                            selected = aiBaseUrl.contains("siliconflow"),
+                            onClick = {
+                                aiBaseUrl = "https://api.siliconflow.cn"
+                                aiModel = "deepseek-ai/DeepSeek-V3"
+                            },
+                            label = { Text("硅基流动") }
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = aiBaseUrl,
+                            onValueChange = { aiBaseUrl = it },
+                            label = { Text("接口地址 (OpenAI 兼容)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = aiModel,
+                            onValueChange = { aiModel = it },
+                            label = { Text("模型名称") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = aiApiKey,
+                            onValueChange = { aiApiKey = it },
+                            label = { Text("API Key（仅存本机）") },
+                            placeholder = { Text("粘贴 sk-... 密钥") },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("未知商户自动 AI 分类与名称清洗", style = MaterialTheme.typography.bodyMedium)
+                        Switch(
+                            checked = aiAutoFallback,
+                            onCheckedChange = {
+                                aiAutoFallback = it
+                                onSaveAiConfig(aiBaseUrl, aiApiKey, aiModel, it)
+                            }
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { onSaveAiConfig(aiBaseUrl, aiApiKey, aiModel, aiAutoFallback) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) { Text("保存配置") }
+                        Button(
+                            onClick = {
+                                onSaveAiConfig(aiBaseUrl, aiApiKey, aiModel, aiAutoFallback)
+                                onTestAiConnection()
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) { Text("测试连通") }
+                    }
+                }
+            }
+        }
+
         // 2. Local Backup / Restore & Official CSV Import
         item(key = "backup-import") {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                SectionHeader("本地数据备份与账单导入")
+                SectionHeader("本地数据备份、截图识账与账单导入")
                 MinimalCard(contentPadding = 16.dp) {
                     Text(
-                        "纯本地使用时建议定期导出备份到手机目录或网盘；也可直接导入微信/支付宝导出的 CSV 账单，自动去重补漏。",
+                        "支持系统分享任意支付截图给「蚍蜉记账」自动识账；也可定期导出 JSON 备份或导入微信/支付宝 CSV 补漏。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -250,11 +362,18 @@ fun SettingsScreen(
                         ) { Text("恢复备份") }
                     }
                     Spacer(Modifier.height(8.dp))
-                    Button(
-                        onClick = { importCsvLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/*", "*/*")) },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) { Text("导入微信 / 支付宝 CSV 账单（自动去重）") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { screenshotLauncher.launch("image/*") },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) { Text("选截图识账") }
+                        Button(
+                            onClick = { importCsvLauncher.launch(arrayOf("text/csv", "text/comma-separated-values", "text/*", "*/*")) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp)
+                        ) { Text("导入CSV账单") }
+                    }
                 }
             }
         }

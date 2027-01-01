@@ -6,6 +6,8 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pifu.ledger.PifuApplication
+import com.pifu.ledger.ai.PrivacySanitizer
+import com.pifu.ledger.ai.ScreenshotOcrHelper
 import com.pifu.ledger.capture.PifuNotificationListenerService
 import com.pifu.ledger.data.local.SyncConfig
 import com.pifu.ledger.domain.model.Account
@@ -129,6 +131,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+
+    private val _aiQaLoading = MutableStateFlow(false)
+    val aiQaLoading: StateFlow<Boolean> = _aiQaLoading.asStateFlow()
+
+    private val _aiQaAnswer = MutableStateFlow<String?>(null)
+    val aiQaAnswer: StateFlow<String?> = _aiQaAnswer.asStateFlow()
+
+    private val _ocrBusy = MutableStateFlow(false)
+    val ocrBusy: StateFlow<Boolean> = _ocrBusy.asStateFlow()
 
     private val _toastMessage = MutableSharedFlow<String>(extraBufferCapacity = 10)
     val toastMessage: SharedFlow<String> = _toastMessage.asSharedFlow()
@@ -484,6 +495,126 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissUpdateBanner() {
         _updateState.value = UpdateUiState.Idle
+    }
+
+    // --- AI Features ② ③ ④ ---
+
+    fun updateAiConfig(baseUrl: String, apiKey: String, model: String, autoClassifyFallback: Boolean) {
+        prefs.updateAiConfig(baseUrl, apiKey, model, autoClassifyFallback)
+        _toastMessage.tryEmit("AI 配置已保存在本地")
+    }
+
+    fun testAiConnection() {
+        viewModelScope.launch {
+            val cfg = prefs.config.value.toAiConfig()
+            val res = ledgerRepo.aiClient.testConnection(cfg)
+            _toastMessage.tryEmit(res.fold({ it }, { "AI 测试失败：${it.message}" }))
+        }
+    }
+
+    fun aiClassifyPendingItem(txId: String) {
+        viewModelScope.launch {
+            _toastMessage.tryEmit("正在调用 AI 识别分类...")
+            val res = ledgerRepo.enrichPendingTransactionWithAi(txId)
+            _toastMessage.tryEmit(res.fold({ it }, { "AI 识别失败：${it.message}" }))
+        }
+    }
+
+    fun recognizeScreenshotUri(context: Context, uri: Uri) {
+        viewModelScope.launch {
+            _ocrBusy.value = true
+            _toastMessage.tryEmit("正在离线 OCR 识别截图文字...")
+            val ocrRes = ScreenshotOcrHelper.recognizeTextFromUri(context, uri)
+            val ocrText = ocrRes.getOrElse { err ->
+                _ocrBusy.value = false
+                _toastMessage.tryEmit("截图文字提取失败：${err.message}")
+                return@launch
+            }
+            if (ocrText.isBlank()) {
+                _ocrBusy.value = false
+                _toastMessage.tryEmit("未在图片中识别到文字")
+                return@launch
+            }
+
+            val aiCfg = prefs.config.value.toAiConfig()
+            val catNames = categories.value.filter { it.type != TransactionType.ADJUSTMENT }.map { it.name }
+            val accNames = accounts.value.map { it.name }
+
+            val extracted = if (aiCfg.isReady) {
+                _toastMessage.tryEmit("OCR 完成，正在用 AI 精准提取账单...")
+                ledgerRepo.aiClient.extractBillFromOcrText(aiCfg, ocrText, catNames, accNames)
+                    .getOrNull()
+                    ?: ScreenshotOcrHelper.extractOfflineFallback(ocrText)
+            } else {
+                ScreenshotOcrHelper.extractOfflineFallback(ocrText)
+            }
+
+            _ocrBusy.value = false
+            if (extracted == null) {
+                _toastMessage.tryEmit("未能从截图中提取到有效金额")
+                return@launch
+            }
+
+            val draft = ledgerRepo.buildDraftFromScreenshotBill(extracted, ocrText)
+            if (draft == null) {
+                _toastMessage.tryEmit("截图金额格式无法解析")
+                return@launch
+            }
+            _editingTransaction.value = draft
+            _toastMessage.tryEmit(if (aiCfg.isReady) "AI 识图完成，请核对后点保存" else "离线 OCR 完成，请核对后点保存")
+        }
+    }
+
+    fun askAiAboutLedger(question: String) {
+        val q = question.trim()
+        if (q.isBlank()) return
+        viewModelScope.launch {
+            val aiCfg = prefs.config.value.toAiConfig()
+            if (!aiCfg.isReady) {
+                _aiQaAnswer.value = "请先前往「设置 → AI 智能助手」粘贴你的 API Key，配置后即可随时自然语言查账与月度消费复盘。"
+                return@launch
+            }
+            _aiQaLoading.value = true
+            val digest = buildAnonymizedDigest()
+            val res = ledgerRepo.aiClient.askLedger(aiCfg, q, digest)
+            _aiQaLoading.value = false
+            res.fold(
+                onSuccess = { _aiQaAnswer.value = it },
+                onFailure = {
+                    _aiQaAnswer.value = "请求失败：${it.message}"
+                }
+            )
+        }
+    }
+
+    private fun buildAnonymizedDigest(): String {
+        val s = monthSummary.value
+        val catMap = categories.value.associateBy { it.id }
+        val ym = selectedMonth.value
+        val monthTx = confirmedTransactions.value.filter { tx ->
+            val dt = Instant.ofEpochMilli(tx.occurredAt).atZone(zone)
+            dt.year == ym.year && dt.monthValue == ym.monthValue && !tx.excludeFromStats
+        }
+        val dateFmt = java.time.format.DateTimeFormatter.ofPattern("MM-dd")
+        return buildString {
+            appendLine("统计月份：${ym.year}年${ym.monthValue}月")
+            appendLine("净支出：${com.pifu.ledger.domain.model.MoneyFormat.formatYuan(s.netExpenseCents)}，收入：${com.pifu.ledger.domain.model.MoneyFormat.formatYuan(s.incomeCents)}，结余：${com.pifu.ledger.domain.model.MoneyFormat.formatYuan(s.netBalanceCents)}")
+            if (s.monthlyBudgetCents > 0L) {
+                appendLine("月度预算：${com.pifu.ledger.domain.model.MoneyFormat.formatYuan(s.monthlyBudgetCents)}，剩余：${com.pifu.ledger.domain.model.MoneyFormat.formatYuan(s.remainingBudgetCents)}")
+            }
+            appendLine("支出分类明细：")
+            s.expenseBreakdown.forEach { b ->
+                appendLine("- ${b.categoryName}: ${com.pifu.ledger.domain.model.MoneyFormat.formatYuan(b.totalCents)} (${(b.ratio * 100).toInt()}%)")
+            }
+            appendLine("近6月支出趋势：" + s.sixMonthTrend.joinToString("，") { "${it.label}支${com.pifu.ledger.domain.model.MoneyFormat.formatPlainDecimal(it.expenseCents)}" })
+            appendLine("本月脱敏流水（最多60条）：")
+            monthTx.take(60).forEach { tx ->
+                val day = Instant.ofEpochMilli(tx.occurredAt).atZone(zone).format(dateFmt)
+                val catName = catMap[tx.categoryId]?.name ?: tx.type.label
+                val safeMerchant = PrivacySanitizer.sanitizeText(tx.merchant).take(20)
+                appendLine("$day | ${tx.type.label} | $catName | $safeMerchant | ${com.pifu.ledger.domain.model.MoneyFormat.formatPlainDecimal(tx.amountCents)}")
+            }
+        }
     }
 
     // --- Optional Server Sync ---

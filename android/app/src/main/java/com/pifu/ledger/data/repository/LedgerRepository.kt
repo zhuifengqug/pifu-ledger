@@ -1,5 +1,7 @@
 package com.pifu.ledger.data.repository
 
+import com.pifu.ledger.ai.AiExtractedBill
+import com.pifu.ledger.ai.AiLedgerClient
 import com.pifu.ledger.data.local.AccountEntity
 import com.pifu.ledger.data.local.CategoryEntity
 import com.pifu.ledger.data.local.DefaultSeedData
@@ -30,8 +32,12 @@ import com.pifu.ledger.domain.parser.CompositeBillParser
 import com.pifu.ledger.domain.parser.ParsedBill
 import com.pifu.ledger.domain.rules.RuleEngine
 import com.pifu.ledger.util.UuidV7
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -172,8 +178,10 @@ class LedgerRepository(
     private val parser: CompositeBillParser = CompositeBillParser(),
     private val dedupEngine: DedupEngine = DedupEngine(),
     private val ruleEngine: RuleEngine = RuleEngine(),
+    val aiClient: AiLedgerClient = AiLedgerClient(),
     private val onLocalMutation: () -> Unit = {}
 ) {
+    private val aiScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val backupJson = Json {
         ignoreUnknownKeys = true
         prettyPrint = true
@@ -211,8 +219,10 @@ class LedgerRepository(
             val missing = DefaultSeedData.defaultCategories().filter { it.id !in catIds && it.id == "cat-adjust" }
             if (missing.isNotEmpty()) db.categoryDao().upsertAll(missing)
         }
-        if (db.ruleDao().getActive().isEmpty()) {
-            db.ruleDao().upsertAll(DefaultSeedData.defaultRules())
+        val allExistingRuleIds = db.ruleDao().getAll().map { it.id }.toSet()
+        val missingRules = DefaultSeedData.defaultRules().filter { it.id !in allExistingRuleIds }
+        if (missingRules.isNotEmpty()) {
+            db.ruleDao().upsertAll(missingRules)
         }
     }
 
@@ -407,10 +417,108 @@ class LedgerRepository(
                     )
                 )
                 onLocalMutation()
+                if (tx.reviewStatus == ReviewStatus.PENDING_REVIEW && !autoConfirmImport) {
+                    val aiCfg = prefs.config.value.toAiConfig()
+                    if (aiCfg.isReady && aiCfg.autoClassifyFallback) {
+                        aiScope.launch { enrichPendingTransactionWithAi(tx.id) }
+                    }
+                }
                 val catName = activeCategories.firstOrNull { it.id == tx.categoryId }?.name ?: "未分类"
                 return IngestOutcome.Recorded(tx, catName)
             }
         }
+    }
+
+    /**
+     * Feature ②: Async background AI enrichment for pending-review transactions that missed local rules.
+     * Runs independently in IO scope so background switches never lose the transaction.
+     */
+    suspend fun enrichPendingTransactionWithAi(txId: String): Result<String> {
+        val aiCfg = prefs.config.value.toAiConfig()
+        if (!aiCfg.isReady) return Result.failure(IllegalStateException("未配置 AI Key"))
+        val entity = db.transactionDao().getById(txId)
+            ?: return Result.failure(IllegalStateException("账单不存在"))
+        val tx = entity.toDomain()
+        val sameTypeCats = db.categoryDao().getActive().map { it.toDomain() }.filter { it.type == tx.type }
+        if (sameTypeCats.isEmpty()) return Result.failure(IllegalStateException("无可用分类"))
+
+        val aiRes = aiClient.classifyFallback(
+            config = aiCfg,
+            merchant = tx.merchant,
+            amountCents = tx.amountCents,
+            type = tx.type,
+            rawSnippet = tx.rawSnippet.ifBlank { tx.merchant },
+            categoryNames = sameTypeCats.map { it.name }
+        )
+        return aiRes.map { suggestion ->
+            val matchedCat = sameTypeCats.firstOrNull {
+                it.name.equals(suggestion.category.trim(), ignoreCase = true) ||
+                    suggestion.category.contains(it.name)
+            }
+            val cleanedMerchant = suggestion.merchant.trim().takeIf { it.length in 2..32 } ?: tx.merchant
+            val aiHint = buildString {
+                append("AI建议：")
+                append(matchedCat?.name ?: suggestion.category)
+                if (suggestion.reason.isNotBlank()) append("（${suggestion.reason}）")
+                if (suggestion.suggestedKeyword.isNotBlank()) append(" · 建议规则词：${suggestion.suggestedKeyword}")
+            }
+            val mergedNote = listOf(tx.note, aiHint).filter { it.isNotBlank() }.distinct().joinToString(" | ")
+            val updated = tx.copy(
+                merchant = cleanedMerchant,
+                categoryId = matchedCat?.id ?: tx.categoryId,
+                note = mergedNote,
+                confidence = maxOf(tx.confidence, suggestion.confidence.coerceIn(0.5f, 0.99f)),
+                updatedAt = System.currentTimeMillis()
+            )
+            db.transactionDao().upsert(updated.toEntity(dirty = true))
+            onLocalMutation()
+            aiHint
+        }
+    }
+
+    /**
+     * Converts an OCR/AI extracted screenshot bill into a pre-filled LedgerTransaction draft
+     * with matched local category & account IDs ready for one-tap user confirmation.
+     */
+    suspend fun buildDraftFromScreenshotBill(extracted: AiExtractedBill, rawOcrText: String): LedgerTransaction? {
+        ensureSeeded()
+        val amountCents = extracted.toAmountCents() ?: return null
+        if (amountCents <= 0L) return null
+        val type = extracted.toTransactionType()
+        val cats = db.categoryDao().getActive().map { it.toDomain() }
+        val accs = db.accountDao().getActive().map { it.toDomain() }
+
+        val matchedCat = cats.firstOrNull {
+            it.type == type && (it.name.equals(extracted.category.trim(), ignoreCase = true) ||
+                (extracted.category.isNotBlank() && extracted.category.contains(it.name)))
+        } ?: cats.firstOrNull { it.type == type }
+
+        val parsedHint = ParsedBill(
+            type = type,
+            amountCents = amountCents,
+            occurredAt = System.currentTimeMillis(),
+            merchant = extracted.merchant.ifBlank { "截图消费" },
+            source = CaptureSource.IMPORT,
+            accountHint = extracted.accountHint.ifBlank { null }
+        )
+        val matchedAccountId = ruleEngine.resolveAccountId(parsedHint, accs)
+        val now = System.currentTimeMillis()
+        return LedgerTransaction(
+            id = UuidV7.generate(now),
+            type = type,
+            amountCents = amountCents,
+            occurredAt = now,
+            merchant = extracted.merchant.trim().ifBlank { "截图消费" },
+            note = extracted.note.trim().ifBlank { "截图识账" },
+            categoryId = matchedCat?.id,
+            accountId = matchedAccountId,
+            source = CaptureSource.IMPORT,
+            reviewStatus = ReviewStatus.CONFIRMED,
+            excludeFromStats = type == TransactionType.TRANSFER,
+            confidence = extracted.confidence,
+            rawSnippet = rawOcrText.take(240),
+            updatedAt = now
+        )
     }
 
     private suspend fun ensureBankCardAccountIfNeeded(parsed: ParsedBill, existing: List<Account>): List<Account> {

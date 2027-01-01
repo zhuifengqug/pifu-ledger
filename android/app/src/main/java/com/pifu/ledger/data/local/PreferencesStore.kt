@@ -2,6 +2,7 @@ package com.pifu.ledger.data.local
 
 import android.content.Context
 import com.pifu.ledger.BuildConfig
+import com.pifu.ledger.ai.AiConfig
 import com.pifu.ledger.util.UuidV7
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,8 +21,19 @@ data class SyncConfig(
     val hideAmounts: Boolean,
     val githubUpdateRepo: String,
     val useChinaMirror: Boolean,
-    val customUpdateUrl: String
-)
+    val customUpdateUrl: String,
+    val aiBaseUrl: String,
+    val aiApiKey: String,
+    val aiModel: String,
+    val aiAutoClassifyFallback: Boolean
+) {
+    fun toAiConfig(): AiConfig = AiConfig(
+        baseUrl = aiBaseUrl,
+        apiKey = aiApiKey,
+        model = aiModel,
+        autoClassifyFallback = aiAutoClassifyFallback
+    )
+}
 
 class PreferencesStore(context: Context) {
     private val prefs = context.getSharedPreferences("pifu_ledger_prefs", Context.MODE_PRIVATE)
@@ -49,7 +61,13 @@ class PreferencesStore(context: Context) {
             githubUpdateRepo = prefs.getString(KEY_GITHUB_REPO, BuildConfig.DEFAULT_GITHUB_REPO)
                 ?: BuildConfig.DEFAULT_GITHUB_REPO,
             useChinaMirror = prefs.getBoolean(KEY_CHINA_MIRROR, true),
-            customUpdateUrl = prefs.getString(KEY_CUSTOM_UPDATE_URL, "") ?: ""
+            customUpdateUrl = prefs.getString(KEY_CUSTOM_UPDATE_URL, "") ?: "",
+            aiBaseUrl = prefs.getString(KEY_AI_BASE_URL, BuildConfig.DEFAULT_AI_BASE_URL)
+                ?: BuildConfig.DEFAULT_AI_BASE_URL,
+            aiApiKey = prefs.getString(KEY_AI_API_KEY, "") ?: "",
+            aiModel = prefs.getString(KEY_AI_MODEL, BuildConfig.DEFAULT_AI_MODEL)
+                ?: BuildConfig.DEFAULT_AI_MODEL,
+            aiAutoClassifyFallback = prefs.getBoolean(KEY_AI_AUTO_CLASSIFY, true)
         )
     }
 
@@ -103,6 +121,16 @@ class PreferencesStore(context: Context) {
         _config.value = readConfig()
     }
 
+    fun updateAiConfig(baseUrl: String, apiKey: String, model: String, autoClassifyFallback: Boolean) {
+        prefs.edit()
+            .putString(KEY_AI_BASE_URL, baseUrl.trim().trimEnd('/'))
+            .putString(KEY_AI_API_KEY, apiKey.trim())
+            .putString(KEY_AI_MODEL, model.trim())
+            .putBoolean(KEY_AI_AUTO_CLASSIFY, autoClassifyFallback)
+            .apply()
+        _config.value = readConfig()
+    }
+
     companion object {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_API_TOKEN = "api_token"
@@ -117,5 +145,9 @@ class PreferencesStore(context: Context) {
         private const val KEY_GITHUB_REPO = "github_update_repo"
         private const val KEY_CHINA_MIRROR = "use_china_mirror"
         private const val KEY_CUSTOM_UPDATE_URL = "custom_update_url"
+        private const val KEY_AI_BASE_URL = "ai_base_url"
+        private const val KEY_AI_API_KEY = "ai_api_key"
+        private const val KEY_AI_MODEL = "ai_model"
+        private const val KEY_AI_AUTO_CLASSIFY = "ai_auto_classify_fallback"
     }
 }

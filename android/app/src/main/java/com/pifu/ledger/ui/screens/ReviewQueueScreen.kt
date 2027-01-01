@@ -41,9 +41,11 @@ import com.pifu.ledger.ui.theme.IncomeGreen
 fun ReviewQueueSheet(
     pendingList: List<LedgerTransaction>,
     categories: List<Category>,
+    aiConfigured: Boolean,
     onConfirm: (txId: String, categoryId: String?, learnRule: Boolean) -> Unit,
     onIgnore: (txId: String) -> Unit,
     onEdit: (LedgerTransaction) -> Unit,
+    onAiClassify: (txId: String) -> Unit,
     onDismiss: () -> Unit
 ) {
     ModalBottomSheet(
@@ -77,9 +79,11 @@ fun ReviewQueueSheet(
                         ReviewItemCard(
                             tx = tx,
                             categories = categories.filter { it.type == tx.type },
+                            aiConfigured = aiConfigured,
                             onConfirm = { catId, learn -> onConfirm(tx.id, catId, learn) },
                             onIgnore = { onIgnore(tx.id) },
-                            onEdit = { onEdit(tx) }
+                            onEdit = { onEdit(tx) },
+                            onAiClassify = { onAiClassify(tx.id) }
                         )
                     }
                 }
@@ -94,11 +98,13 @@ fun ReviewQueueSheet(
 private fun ReviewItemCard(
     tx: LedgerTransaction,
     categories: List<Category>,
+    aiConfigured: Boolean,
     onConfirm: (String?, Boolean) -> Unit,
     onIgnore: () -> Unit,
-    onEdit: () -> Unit
+    onEdit: () -> Unit,
+    onAiClassify: () -> Unit
 ) {
-    var selectedCatId by remember(tx.id) { mutableStateOf(tx.categoryId ?: categories.firstOrNull()?.id) }
+    var selectedCatId by remember(tx.id, tx.categoryId) { mutableStateOf(tx.categoryId ?: categories.firstOrNull()?.id) }
 
     MinimalCard(contentPadding = 14.dp) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -120,6 +126,15 @@ private fun ReviewItemCard(
                     prefixOverride = if (tx.type == TransactionType.EXPENSE) "-" else "+",
                     style = MaterialTheme.typography.titleLarge,
                     color = if (tx.type == TransactionType.EXPENSE) ExpenseRed else IncomeGreen
+                )
+            }
+
+            if (tx.note.contains("AI建议")) {
+                Text(
+                    text = tx.note,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Medium
                 )
             }
 
@@ -146,10 +161,13 @@ private fun ReviewItemCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 TextButton(onClick = onIgnore) { Text("忽略", color = ExpenseRed) }
+                if (aiConfigured) {
+                    TextButton(onClick = onAiClassify) { Text("AI分类") }
+                }
                 OutlinedButton(onClick = onEdit) { Text("编辑") }
                 Spacer(Modifier.weight(1f))
                 Button(onClick = { onConfirm(selectedCatId, true) }) {

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.MenuBook
 import androidx.compose.material.icons.rounded.AccountBalance
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Apartment
@@ -254,7 +255,7 @@ fun categoryVectorFor(iconKey: String): ImageVector = when (iconKey) {
     "apartment" -> Icons.Rounded.Apartment
     "sports_esports" -> Icons.Rounded.SportsEsports
     "medical_services" -> Icons.Rounded.MedicalServices
-    "menu_book" -> Icons.Rounded.MenuBook
+    "menu_book" -> Icons.AutoMirrored.Rounded.MenuBook
     "card_giftcard" -> Icons.Rounded.CardGiftcard
     "payments" -> Icons.Rounded.Payments
     "emoji_events" -> Icons.Rounded.EmojiEvents

@@ -1,14 +1,17 @@
 package com.pifu.ledger.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ListAlt
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.BarChart
-import androidx.compose.material.icons.rounded.ListAlt
+import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
@@ -70,7 +73,14 @@ fun PifuApp(viewModel: MainViewModel) {
     val dirtyCount by viewModel.dirtyCount.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
     val updateState by viewModel.updateState.collectAsStateWithLifecycle()
+    val aiQaLoading by viewModel.aiQaLoading.collectAsStateWithLifecycle()
+    val aiQaAnswer by viewModel.aiQaAnswer.collectAsStateWithLifecycle()
+    val ocrBusy by viewModel.ocrBusy.collectAsStateWithLifecycle()
     val editingTransaction by viewModel.editingTransaction.collectAsStateWithLifecycle()
+
+    val quickScreenshotPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent()
+    ) { uri -> if (uri != null) viewModel.recognizeScreenshotUri(context, uri) }
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val filterType by viewModel.filterType.collectAsStateWithLifecycle()
     val filterAccountId by viewModel.filterAccountId.collectAsStateWithLifecycle()
@@ -107,6 +117,16 @@ fun PifuApp(viewModel: MainViewModel) {
                 ),
                 actions = {
                     if (currentTab == 0) {
+                        IconButton(
+                            onClick = { quickScreenshotPicker.launch("image/*") },
+                            enabled = !ocrBusy
+                        ) {
+                            Icon(
+                                Icons.Rounded.ImageSearch,
+                                contentDescription = "截图识账",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         IconButton(onClick = { showSearchBar = !showSearchBar }) {
                             Icon(
                                 Icons.Rounded.Search,
@@ -157,7 +177,7 @@ fun PifuApp(viewModel: MainViewModel) {
                     NavigationBarItem(
                         selected = currentTab == 0,
                         onClick = { currentTab = 0 },
-                        icon = { Icon(Icons.Rounded.ListAlt, contentDescription = null) },
+                        icon = { Icon(Icons.AutoMirrored.Rounded.ListAlt, contentDescription = null) },
                         label = { Text("流水") },
                         colors = navColors
                     )
@@ -246,9 +266,12 @@ fun PifuApp(viewModel: MainViewModel) {
                     selectedMonth = selectedMonth,
                     summary = summary,
                     hideAmounts = syncConfig.hideAmounts,
+                    aiQaLoading = aiQaLoading,
+                    aiQaAnswer = aiQaAnswer,
                     onPrevMonth = { viewModel.prevMonth() },
                     onNextMonth = { viewModel.nextMonth() },
-                    onSetMonthlyBudget = { viewModel.setMonthlyBudget(it) }
+                    onSetMonthlyBudget = { viewModel.setMonthlyBudget(it) },
+                    onAskAi = { viewModel.askAiAboutLedger(it) }
                 )
 
                 3 -> SettingsScreen(
@@ -267,6 +290,9 @@ fun PifuApp(viewModel: MainViewModel) {
                     onExportBackup = { uri -> viewModel.exportBackupToUri(context, uri) },
                     onRestoreBackup = { uri -> viewModel.restoreBackupFromUri(context, uri) },
                     onImportCsv = { uri -> viewModel.importCsvFromUri(context, uri) },
+                    onPickScreenshotOcr = { uri -> viewModel.recognizeScreenshotUri(context, uri) },
+                    onSaveAiConfig = { url, key, model, auto -> viewModel.updateAiConfig(url, key, model, auto) },
+                    onTestAiConnection = { viewModel.testAiConnection() },
                     onSaveServerConfig = { u, t -> viewModel.updateServerConfig(u, t) },
                     onTestConnection = { viewModel.testServerConnection() },
                     onSyncNow = { viewModel.triggerSyncNow() },
@@ -287,12 +313,14 @@ fun PifuApp(viewModel: MainViewModel) {
         ReviewQueueSheet(
             pendingList = pendingTransactions,
             categories = categories,
+            aiConfigured = syncConfig.toAiConfig().isReady,
             onConfirm = { txId, catId, learn -> viewModel.confirmReview(txId, catId, null, learn) },
             onIgnore = { viewModel.ignoreReview(it) },
             onEdit = {
                 showReviewSheet = false
                 viewModel.startEditing(it)
             },
+            onAiClassify = { viewModel.aiClassifyPendingItem(it) },
             onDismiss = { showReviewSheet = false }
         )
     }

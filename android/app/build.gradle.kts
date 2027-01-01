@@ -23,10 +23,12 @@ android {
         applicationId = "com.pifu.ledger"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
 
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"zhuifengqug/pifu-ledger\"")
+        buildConfigField("String", "DEFAULT_AI_BASE_URL", "\"https://api-a6api.asia\"")
+        buildConfigField("String", "DEFAULT_AI_MODEL", "\"deepseek-v4.1-flash-1214\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -99,6 +101,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.mlkit.text.recognition.chinese)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
