@@ -17,9 +17,10 @@ import com.pifu.ledger.domain.model.TransactionType
         TransactionEntity::class,
         RecurringBillEntity::class,
         SavingsGoalEntity::class,
+        FundHoldingEntity::class,
         RawEventEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class PifuDatabase : RoomDatabase() {
@@ -29,6 +30,7 @@ abstract class PifuDatabase : RoomDatabase() {
     abstract fun transactionDao(): TransactionDao
     abstract fun recurringBillDao(): RecurringBillDao
     abstract fun savingsGoalDao(): SavingsGoalDao
+    abstract fun fundHoldingDao(): FundHoldingDao
     abstract fun rawEventDao(): RawEventDao
 
     companion object {
@@ -77,13 +79,38 @@ abstract class PifuDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS fund_holdings (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        code TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        isMoneyFund INTEGER NOT NULL DEFAULT 0,
+                        sharesScaled INTEGER NOT NULL,
+                        costCents INTEGER NOT NULL,
+                        latestNavScaled INTEGER NOT NULL,
+                        latestNavDate TEXT NOT NULL DEFAULT '',
+                        dailyChangePct REAL NOT NULL DEFAULT 0.0,
+                        tenThousandProfitYuan REAL NOT NULL DEFAULT 0.0,
+                        note TEXT NOT NULL DEFAULT '',
+                        updatedAt INTEGER NOT NULL,
+                        deletedAt INTEGER
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_fund_holdings_code ON fund_holdings(code)")
+            }
+        }
+
         fun create(context: Context): PifuDatabase {
             return Room.databaseBuilder(
                 context.applicationContext,
                 PifuDatabase::class.java,
                 DB_NAME
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
         }
     }
@@ -108,6 +135,7 @@ object DefaultSeedData {
             updatedAt = SEED_TIME
         ),
         AccountEntity("acc-bank-default", "储蓄卡", AccountType.DEBIT_CARD.name, iconKey = "bank", updatedAt = SEED_TIME),
+        AccountEntity("acc-fund", "基金账户", AccountType.INVESTMENT.name, iconKey = "trending_up", updatedAt = SEED_TIME),
         AccountEntity("acc-cash", "现金", AccountType.CASH.name, iconKey = "cash", updatedAt = SEED_TIME)
     )
 
@@ -121,11 +149,13 @@ object DefaultSeedData {
         CategoryEntity("cat-medical", "医疗", TransactionType.EXPENSE.name, "medical_services", 0xFFDC2626, 7, SEED_TIME),
         CategoryEntity("cat-study", "学习", TransactionType.EXPENSE.name, "menu_book", 0xFF0284C7, 8, SEED_TIME),
         CategoryEntity("cat-social", "人情", TransactionType.EXPENSE.name, "card_giftcard", 0xFFEA580C, 9, SEED_TIME),
+        CategoryEntity("cat-invest-loss", "理财亏损", TransactionType.EXPENSE.name, "trending_down", 0xFFDC2626, 90, SEED_TIME),
         CategoryEntity("cat-other-exp", "其他支出", TransactionType.EXPENSE.name, "category", 0xFF64748B, 99, SEED_TIME),
 
         CategoryEntity("cat-salary", "工资", TransactionType.INCOME.name, "payments", 0xFF257A57, 1, SEED_TIME),
         CategoryEntity("cat-bonus", "生活费/奖金", TransactionType.INCOME.name, "emoji_events", 0xFF059669, 2, SEED_TIME),
-        CategoryEntity("cat-refund", "退款返还", TransactionType.INCOME.name, "replay", 0xFF0891B2, 3, SEED_TIME),
+        CategoryEntity("cat-invest-gain", "理财收益", TransactionType.INCOME.name, "trending_up", 0xFF059669, 3, SEED_TIME),
+        CategoryEntity("cat-refund", "退款返还", TransactionType.INCOME.name, "replay", 0xFF0891B2, 4, SEED_TIME),
         CategoryEntity("cat-other-inc", "其他收入", TransactionType.INCOME.name, "savings", 0xFF2F7D6D, 99, SEED_TIME),
 
         CategoryEntity("cat-transfer", "账户互转", TransactionType.TRANSFER.name, "swap_horiz", 0xFF64748B, 1, SEED_TIME),
@@ -171,11 +201,12 @@ object DefaultSeedData {
         // 人情社交
         RuleEntity("rule-social", "鲜花礼物与人情", "礼金|份子|鲜花|花店|蛋糕|礼物|伴手礼|请客", targetCategoryId = "cat-social", typeFilter = TransactionType.EXPENSE.name, priority = 21, updatedAt = SEED_TIME),
 
-        // 收入：工资 / 生活费奖学金返现
+        // 收入：工资 / 生活费奖学金 / 理财收益
         RuleEntity("rule-salary", "工资与实习劳务", "工资|代发|薪资|劳务|兼职|实习|津贴", targetCategoryId = "cat-salary", typeFilter = TransactionType.INCOME.name, priority = 30, updatedAt = SEED_TIME),
+        RuleEntity("rule-invest-gain", "余额宝零钱通与基金收益", "余额宝收益|零钱通收益|理财通收益|昨日收益|理财收益|基金分红|万份收益", targetCategoryId = "cat-invest-gain", typeFilter = TransactionType.INCOME.name, priority = 32, updatedAt = SEED_TIME),
         RuleEntity("rule-bonus", "生活费奖学金与收益", "生活费|奖学金|助学金|奖金|分红|利息|结息|收益|返现|补贴", targetCategoryId = "cat-bonus", typeFilter = TransactionType.INCOME.name, priority = 28, updatedAt = SEED_TIME),
 
-        // 内部转账与还款
-        RuleEntity("rule-transfer", "内部划转与还款", "零钱通|余额宝|花呗还款|白条还款|信用卡还款|自动还款|提现|充值|本人账户", targetCategoryId = "cat-transfer", typeFilter = TransactionType.TRANSFER.name, priority = 32, updatedAt = SEED_TIME)
+        // 内部转账、还款与基金申赎
+        RuleEntity("rule-transfer", "内部划转与还款", "零钱通|余额宝|花呗还款|白条还款|信用卡还款|自动还款|提现|充值|本人账户|基金买入|基金申购|基金定投|基金赎回|基金卖出|理财通", targetCategoryId = "cat-transfer", typeFilter = TransactionType.TRANSFER.name, priority = 32, updatedAt = SEED_TIME)
     )
 }

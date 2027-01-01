@@ -181,6 +181,24 @@ interface SavingsGoalDao {
 }
 
 @Dao
+interface FundHoldingDao {
+    @Query("SELECT * FROM fund_holdings WHERE deletedAt IS NULL ORDER BY updatedAt DESC")
+    fun observeActive(): Flow<List<FundHoldingEntity>>
+
+    @Query("SELECT * FROM fund_holdings WHERE deletedAt IS NULL")
+    suspend fun getActive(): List<FundHoldingEntity>
+
+    @Query("SELECT * FROM fund_holdings WHERE id = :id")
+    suspend fun getById(id: String): FundHoldingEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: FundHoldingEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<FundHoldingEntity>)
+}
+
+@Dao
 interface RawEventDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: RawEventEntity)

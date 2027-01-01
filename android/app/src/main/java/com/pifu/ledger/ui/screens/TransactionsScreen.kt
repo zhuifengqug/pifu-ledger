@@ -436,10 +436,15 @@ fun MinimalMonthOverviewCard(
             color = MaterialTheme.colorScheme.onSurface,
             splitDecimals = true
         )
-        if (summary.refundedCents > 0L && !hideAmounts) {
+        if ((summary.refundedCents > 0L || summary.investNetProfitCents != 0L) && !hideAmounts) {
             Text(
-                text = "已抵扣退款 ${MoneyFormat.formatYuan(summary.refundedCents)}",
-                style = MaterialTheme.typography.bodySmall,
+                text = buildString {
+                    if (summary.refundedCents > 0L) append("已抵扣退款 ${MoneyFormat.formatYuan(summary.refundedCents)}  ")
+                    if (summary.investNetProfitCents != 0L) {
+                        append("本月理财盈亏 ${MoneyFormat.formatYuan(summary.investNetProfitCents, signed = true)}")
+                    }
+                }.trim(),
+                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }

@@ -27,6 +27,7 @@ enum class AccountType(val label: String, val isLiability: Boolean = false) {
     ALIPAY("支付宝"),
     DEBIT_CARD("储蓄卡"),
     CREDIT_CARD("信用账户", isLiability = true),
+    INVESTMENT("投资理财"),
     CASH("现金"),
     OTHER("其他")
 }
@@ -126,6 +127,98 @@ data class SavingsGoal(
     val updatedAt: Long = 0L,
     val deletedAt: Long? = null
 )
+
+/**
+ * Fund holding with 4-decimal scaled integer shares & NAVs (scale = 10_000) to avoid float drift.
+ * For money-market funds (货币基金 like 天弘余额宝), unit NAV is fixed at 1.0000 (10_000L),
+ * while dailyChangePct holds 7-day annualized yield (%) and tenThousandProfitYuan holds 万份收益.
+ */
+data class FundHolding(
+    val id: String,
+    val code: String,
+    val name: String,
+    val isMoneyFund: Boolean = false,
+    val sharesScaled: Long,
+    val costCents: Long,
+    val latestNavScaled: Long,
+    val latestNavDate: String = "",
+    val dailyChangePct: Double = 0.0,
+    val tenThousandProfitYuan: Double = 0.0,
+    val note: String = "",
+    val updatedAt: Long = 0L,
+    val deletedAt: Long? = null
+) {
+    val shares: Double get() = sharesScaled / 10000.0
+    val costNav: Double
+        get() = if (isMoneyFund) 1.0 else if (shares > 0.0) (costCents / 100.0) / shares else 0.0
+    val latestNav: Double get() = if (isMoneyFund) 1.0 else latestNavScaled / 10000.0
+
+    val marketValueCents: Long
+        get() {
+            val effNav = if (isMoneyFund) 10000L else latestNavScaled
+            return java.math.BigDecimal(sharesScaled)
+                .multiply(java.math.BigDecimal(effNav))
+                .divide(java.math.BigDecimal(1_000_000L), 0, java.math.RoundingMode.HALF_UP)
+                .longValueExact()
+        }
+
+    val totalProfitCents: Long get() = marketValueCents - costCents
+
+    val totalReturnPct: Double
+        get() = if (costCents > 0L) (totalProfitCents.toDouble() / costCents.toDouble()) * 100.0 else 0.0
+
+    val dailyProfitCents: Long
+        get() = if (isMoneyFund) {
+            kotlin.math.round(marketValueCents * tenThousandProfitYuan / 10000.0).toLong()
+        } else {
+            val denom = 1.0 + dailyChangePct / 100.0
+            if (denom <= 0.0) 0L else {
+                val prevCents = marketValueCents / denom
+                kotlin.math.round(marketValueCents - prevCents).toLong()
+            }
+        }
+
+    companion object {
+        fun scale4(value: Double): Long = kotlin.math.round(value * 10000.0).toLong()
+
+        fun fromAmountAndProfit(
+            id: String,
+            code: String,
+            name: String,
+            isMoneyFund: Boolean,
+            currentAmountCents: Long,
+            totalProfitCents: Long,
+            latestNavScaled: Long,
+            latestNavDate: String,
+            dailyChangePct: Double,
+            tenThousandProfitYuan: Double,
+            note: String = "",
+            updatedAt: Long = System.currentTimeMillis()
+        ): FundHolding {
+            val effNav = if (isMoneyFund || latestNavScaled <= 0L) 10000L else latestNavScaled
+            val sharesScaled = java.math.BigDecimal(currentAmountCents)
+                .multiply(java.math.BigDecimal(1_000_000L))
+                .divide(java.math.BigDecimal(effNav), 0, java.math.RoundingMode.HALF_UP)
+                .longValueExact()
+                .coerceAtLeast(1L)
+            val exactCostCents = (currentAmountCents - totalProfitCents).coerceAtLeast(0L)
+            return FundHolding(
+                id = id,
+                code = code,
+                name = name,
+                isMoneyFund = isMoneyFund,
+                sharesScaled = sharesScaled,
+                costCents = exactCostCents,
+                latestNavScaled = effNav,
+                latestNavDate = latestNavDate,
+                dailyChangePct = dailyChangePct,
+                tenThousandProfitYuan = tenThousandProfitYuan,
+                note = note,
+                updatedAt = updatedAt
+            )
+        }
+    }
+}
 
 data class RawCaptureInput(
     val source: CaptureSource,

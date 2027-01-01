@@ -17,7 +17,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.MenuBook
+import androidx.compose.material.icons.automirrored.rounded.TrendingDown
+import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.AccountBalance
+import androidx.compose.material.icons.automirrored.rounded.TrendingDown
+import androidx.compose.material.icons.automirrored.rounded.TrendingUp
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Apartment
 import androidx.compose.material.icons.rounded.CardGiftcard
@@ -213,6 +217,7 @@ fun AccountIconBadge(
         AccountType.WECHAT -> Color(0xFF258A52)
         AccountType.ALIPAY -> Color(0xFF2563EB)
         AccountType.CREDIT_CARD -> Color(0xFFC97A16)
+        AccountType.INVESTMENT -> Color(0xFF0F766E)
         AccountType.DEBIT_CARD -> SagePrimary
         AccountType.CASH -> Color(0xFF475569)
         AccountType.OTHER -> Color(0xFF64748B)
@@ -223,9 +228,11 @@ fun AccountIconBadge(
         "savings" -> Icons.Rounded.Savings
         "credit_card" -> Icons.Rounded.CreditCard
         "bank" -> Icons.Rounded.AccountBalance
+        "trending_up" -> Icons.AutoMirrored.Rounded.TrendingUp
         "cash" -> Icons.Rounded.LocalAtm
         else -> when (accountType) {
             AccountType.CREDIT_CARD -> Icons.Rounded.CreditCard
+            AccountType.INVESTMENT -> Icons.AutoMirrored.Rounded.TrendingUp
             AccountType.DEBIT_CARD -> Icons.Rounded.AccountBalance
             AccountType.CASH -> Icons.Rounded.LocalAtm
             else -> Icons.Rounded.AccountBalanceWallet
@@ -263,6 +270,8 @@ fun categoryVectorFor(iconKey: String): ImageVector = when (iconKey) {
     "savings" -> Icons.Rounded.Savings
     "swap_horiz" -> Icons.Rounded.SwapHoriz
     "tune" -> Icons.Rounded.Tune
+    "trending_up" -> Icons.AutoMirrored.Rounded.TrendingUp
+    "trending_down" -> Icons.AutoMirrored.Rounded.TrendingDown
     else -> Icons.Rounded.Category
 }
 

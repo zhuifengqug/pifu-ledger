@@ -68,6 +68,9 @@ fun PifuApp(viewModel: MainViewModel) {
     val rules by viewModel.rules.collectAsStateWithLifecycle()
     val recurringBills by viewModel.recurringBills.collectAsStateWithLifecycle()
     val savingsGoals by viewModel.savingsGoals.collectAsStateWithLifecycle()
+    val fundHoldings by viewModel.fundHoldings.collectAsStateWithLifecycle()
+    val fundSearchResults by viewModel.fundSearchResults.collectAsStateWithLifecycle()
+    val isRefreshingFunds by viewModel.isRefreshingFunds.collectAsStateWithLifecycle()
     val permissionStatus by viewModel.permissionStatus.collectAsStateWithLifecycle()
     val syncConfig by viewModel.syncConfig.collectAsStateWithLifecycle()
     val dirtyCount by viewModel.dirtyCount.collectAsStateWithLifecycle()
@@ -249,17 +252,27 @@ fun PifuApp(viewModel: MainViewModel) {
                     allTransactions = allConfirmed,
                     recurringBills = recurringBills,
                     savingsGoals = savingsGoals,
+                    fundHoldings = fundHoldings,
+                    fundSearchResults = fundSearchResults,
+                    isRefreshingFunds = isRefreshingFunds,
                     hideAmounts = syncConfig.hideAmounts,
                     onSaveAccount = { viewModel.saveAccount(it) },
                     onDeleteAccount = { viewModel.deleteAccount(it) },
-                    onCalibrateBalance = { id, cents -> viewModel.calibrateAccountBalance(id, cents) },
+                    onCalibrateBalance = { id, cents, asPnl -> viewModel.calibrateAccountBalance(id, cents, asPnl) },
                     onCreateTransfer = { f, t, c, n -> viewModel.createTransfer(f, t, c, n) },
                     onSaveRecurringBill = { viewModel.saveRecurringBill(it) },
                     onDeleteRecurringBill = { viewModel.deleteRecurringBill(it) },
                     onRecordRecurringNow = { viewModel.recordRecurringBillNow(it) },
                     onSaveSavingsGoal = { viewModel.saveSavingsGoal(it) },
                     onAdjustSavingsGoal = { id, delta -> viewModel.adjustSavingsGoal(id, delta) },
-                    onDeleteSavingsGoal = { viewModel.deleteSavingsGoal(it) }
+                    onDeleteSavingsGoal = { viewModel.deleteSavingsGoal(it) },
+                    onSearchFunds = { viewModel.searchFunds(it) },
+                    onClearFundSearch = { viewModel.clearFundSearch() },
+                    onFetchFundQuote = { code, cb -> viewModel.fetchSingleFundQuote(code, cb) },
+                    onSaveFundHolding = { viewModel.saveFundHolding(it) },
+                    onTradeFundHolding = { id, amt, buy, acc -> viewModel.tradeFundHolding(id, amt, buy, acc) },
+                    onDeleteFundHolding = { viewModel.deleteFundHolding(it) },
+                    onRefreshAllFunds = { viewModel.refreshAllFunds() }
                 )
 
                 2 -> SummaryScreen(

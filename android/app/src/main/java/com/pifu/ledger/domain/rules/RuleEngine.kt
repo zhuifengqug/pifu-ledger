@@ -99,6 +99,7 @@ class RuleEngine(
             if (h.contains("花呗")) active.firstOrNull { it.name.contains("花呗") }?.let { return it.id }
             if (h.contains("余额宝")) active.firstOrNull { it.name.contains("余额宝") }?.let { return it.id }
             if (h.contains("零钱通")) active.firstOrNull { it.name.contains("零钱通") }?.let { return it.id }
+            if (h.contains("基金") || h.contains("理财")) active.firstOrNull { it.id == "acc-fund" || it.type == AccountType.INVESTMENT }?.let { return it.id }
             if (h.contains("微信")) active.firstOrNull { it.id == "acc-wechat" || it.type == AccountType.WECHAT }?.let { return it.id }
             if (h.contains("支付宝")) active.firstOrNull { it.id == "acc-alipay" || it.type == AccountType.ALIPAY }?.let { return it.id }
             val last4Match = Regex("\\((\\d{4})\\)").find(h)?.groupValues?.getOrNull(1)

@@ -1,5 +1,6 @@
 package com.pifu.ledger.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,11 +16,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
@@ -35,6 +40,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -46,12 +52,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.pifu.ledger.data.remote.FundQuote
+import com.pifu.ledger.data.remote.FundSearchItem
 import com.pifu.ledger.domain.model.Account
 import com.pifu.ledger.domain.model.AccountType
 import com.pifu.ledger.domain.model.Category
+import com.pifu.ledger.domain.model.FundHolding
 import com.pifu.ledger.domain.model.LedgerTransaction
 import com.pifu.ledger.domain.model.MoneyFormat
 import com.pifu.ledger.domain.model.RecurringBill
@@ -77,35 +89,51 @@ fun WalletScreen(
     allTransactions: List<LedgerTransaction>,
     recurringBills: List<RecurringBill>,
     savingsGoals: List<SavingsGoal>,
+    fundHoldings: List<FundHolding>,
+    fundSearchResults: List<FundSearchItem>,
+    isRefreshingFunds: Boolean,
     hideAmounts: Boolean,
     onSaveAccount: (Account) -> Unit,
     onDeleteAccount: (String) -> Unit,
-    onCalibrateBalance: (String, Long) -> Unit,
+    onCalibrateBalance: (String, Long, Boolean) -> Unit,
     onCreateTransfer: (String, String, Long, String) -> Unit,
     onSaveRecurringBill: (RecurringBill) -> Unit,
     onDeleteRecurringBill: (String) -> Unit,
     onRecordRecurringNow: (String) -> Unit,
     onSaveSavingsGoal: (SavingsGoal) -> Unit,
     onAdjustSavingsGoal: (String, Long) -> Unit,
-    onDeleteSavingsGoal: (String) -> Unit
+    onDeleteSavingsGoal: (String) -> Unit,
+    onSearchFunds: (String) -> Unit,
+    onClearFundSearch: () -> Unit,
+    onFetchFundQuote: (String, (FundQuote?) -> Unit) -> Unit,
+    onSaveFundHolding: (FundHolding) -> Unit,
+    onTradeFundHolding: (String, Long, Boolean, String?) -> Unit,
+    onDeleteFundHolding: (String) -> Unit,
+    onRefreshAllFunds: () -> Unit
 ) {
-    var segment by remember { mutableIntStateOf(0) } // 0: 账户, 1: 周期订阅, 2: 存钱目标
+    // 0: 账户, 1: 基金, 2: 订阅, 3: 攒钱
+    var segment by remember { mutableIntStateOf(0) }
     var selectedAccountDetail by remember { mutableStateOf<AccountBalanceItem?>(null) }
     var editingAccount by remember { mutableStateOf<Account?>(null) }
     var showCreateAccount by remember { mutableStateOf(false) }
     var showTransferDialog by remember { mutableStateOf(false) }
     var transferPresetToId by remember { mutableStateOf<String?>(null) }
-    var calibratingAccount by remember { mutableStateOf<AccountBalanceItem?>(null) }
+    var calibratingAccount by remember { mutableStateOf<Pair<AccountBalanceItem, Boolean>?>(null) } // item to defaultRecordAsPnl
+
+    var showAddFund by remember { mutableStateOf(false) }
+    var selectedFundDetail by remember { mutableStateOf<FundHolding?>(null) }
+    var tradingFund by remember { mutableStateOf<Pair<FundHolding, Boolean>?>(null) } // holding to isBuy
+
     var showAddRecurring by remember { mutableStateOf(false) }
     var showAddGoal by remember { mutableStateOf(false) }
-    var adjustingGoal by remember { mutableStateOf<Pair<SavingsGoal, Boolean>?>(null) } // goal to isDeposit
+    var adjustingGoal by remember { mutableStateOf<Pair<SavingsGoal, Boolean>?>(null) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Minimalist 3-segment switcher inside Wallet
+        // Minimalist 4-segment switcher inside Wallet
         item(key = "wallet-segment") {
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -118,7 +146,7 @@ fun WalletScreen(
                         .padding(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    listOf("资产账户", "周期订阅", "存钱目标").forEachIndexed { idx, label ->
+                    listOf("账户", "基金", "订阅", "攒钱").forEachIndexed { idx, label ->
                         val active = segment == idx
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -134,7 +162,7 @@ fun WalletScreen(
                                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                 color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(vertical = 8.dp),
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                textAlign = TextAlign.Center
                             )
                         }
                     }
@@ -156,6 +184,13 @@ fun WalletScreen(
                             color = MaterialTheme.colorScheme.onSurface,
                             splitDecimals = true
                         )
+                        if (walletSummary.fundTotalMarketValueCents > 0L && !hideAmounts) {
+                            Text(
+                                text = "已含基金持仓市值 ${MoneyFormat.formatYuan(walletSummary.fundTotalMarketValueCents)}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         Spacer(Modifier.height(14.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -219,8 +254,28 @@ fun WalletScreen(
                                 items = walletSummary.dailyAccounts,
                                 hideAmounts = hideAmounts,
                                 onClickItem = { selectedAccountDetail = it },
-                                onQuickAction = { calibratingAccount = it },
+                                onQuickAction = { calibratingAccount = it to false },
                                 quickActionLabel = "校准"
+                            )
+                        }
+                    }
+                }
+
+                // Wealth & Investment Accounts (Yu'ebao / Lingqiantong / Investment)
+                if (walletSummary.wealthAccounts.isNotEmpty()) {
+                    item(key = "group-wealth") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SectionHeader(
+                                title = "理财与收益账户（余额宝 / 零钱通 / 基金）",
+                                actionLabel = "看基金持仓 →",
+                                onAction = { segment = 1 }
+                            )
+                            AccountGroupCard(
+                                items = walletSummary.wealthAccounts,
+                                hideAmounts = hideAmounts,
+                                onClickItem = { selectedAccountDetail = it },
+                                onQuickAction = { calibratingAccount = it to true },
+                                quickActionLabel = "更新市值"
                             )
                         }
                     }
@@ -235,14 +290,14 @@ fun WalletScreen(
                                 items = walletSummary.bankAccounts,
                                 hideAmounts = hideAmounts,
                                 onClickItem = { selectedAccountDetail = it },
-                                onQuickAction = { calibratingAccount = it },
+                                onQuickAction = { calibratingAccount = it to false },
                                 quickActionLabel = "校准"
                             )
                         }
                     }
                 }
 
-                // Credit Accounts (Huabei & Credit Cards)
+                // Credit Accounts
                 if (walletSummary.creditAccounts.isNotEmpty()) {
                     item(key = "group-credit") {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -263,7 +318,195 @@ fun WalletScreen(
             }
 
             1 -> {
-                // Recurring Bills / Subscriptions Segment
+                // Fund Portfolio Segment (Scheme 2)
+                val totalReturnPct = if (walletSummary.fundTotalCostCents > 0L) {
+                    walletSummary.fundTotalProfitCents.toDouble() / walletSummary.fundTotalCostCents.toDouble() * 100.0
+                } else 0.0
+
+                item(key = "fund-summary") {
+                    MinimalCard(contentPadding = 18.dp) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Column {
+                                Text("基金持仓总市值", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Spacer(Modifier.height(2.dp))
+                                MoneyText(
+                                    cents = walletSummary.fundTotalMarketValueCents,
+                                    hideAmounts = hideAmounts,
+                                    style = MaterialTheme.typography.headlineLarge.copy(fontWeight = FontWeight.Bold),
+                                    splitDecimals = true
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onRefreshAllFunds,
+                                enabled = !isRefreshingFunds && fundHoldings.isNotEmpty(),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(if (isRefreshingFunds) "刷新中" else "刷净值", style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+
+                        if (isRefreshingFunds) {
+                            Spacer(Modifier.height(10.dp))
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(3.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                            )
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(24.dp)
+                        ) {
+                            Column {
+                                Text("最近交易日盈亏", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                MoneyText(
+                                    cents = walletSummary.fundDailyProfitCents,
+                                    hideAmounts = hideAmounts,
+                                    signed = true,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = chinaPnlColor(walletSummary.fundDailyProfitCents)
+                                )
+                            }
+                            Column {
+                                Text("累计持有收益", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    MoneyText(
+                                        cents = walletSummary.fundTotalProfitCents,
+                                        hideAmounts = hideAmounts,
+                                        signed = true,
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = chinaPnlColor(walletSummary.fundTotalProfitCents)
+                                    )
+                                    if (walletSummary.fundTotalCostCents > 0L) {
+                                        Text(
+                                            text = "${if (totalReturnPct >= 0) "+" else ""}${String.format("%.2f", totalReturnPct)}%",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                            color = chinaPnlColor(walletSummary.fundTotalProfitCents)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+                        Button(
+                            onClick = {
+                                onClearFundSearch()
+                                showAddFund = true
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("添加基金 / 货币基金（支持代码或名称搜索）")
+                        }
+                    }
+                }
+
+                if (fundHoldings.isEmpty()) {
+                    item(key = "fund-empty") {
+                        MinimalCard(contentPadding = 24.dp) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text("暂无基金持仓", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                                Text(
+                                    "支持输入 6 位代码（如 005827、000198）或名称搜索，直接照抄支付宝里的「持有金额 + 持有收益」即可自动算份额与每日盈亏。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    item(key = "fund-list") {
+                        MinimalCard(contentPadding = 0.dp) {
+                            fundHoldings.forEachIndexed { idx, h ->
+                                if (idx > 0) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        thickness = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { selectedFundDetail = h }
+                                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(
+                                                text = h.name,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.surfaceVariant
+                                            ) {
+                                                Text(
+                                                    text = h.code,
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                        }
+                                        Spacer(Modifier.height(3.dp))
+                                        val meta = if (h.isMoneyFund) {
+                                            "7日年化 ${String.format("%.2f", h.dailyChangePct)}% · 万份收益 ¥${String.format("%.4f", h.tenThousandProfitYuan)}"
+                                        } else {
+                                            "净值 ${String.format("%.4f", h.latestNav)} (${h.latestNavDate.ifBlank { "待刷新" }}) · 日涨跌 ${if (h.dailyChangePct >= 0) "+" else ""}${String.format("%.2f", h.dailyChangePct)}%"
+                                        }
+                                        Text(
+                                            text = meta,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        MoneyText(
+                                            cents = h.marketValueCents,
+                                            hideAmounts = hideAmounts,
+                                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                                        )
+                                        val subPnl = if (h.isMoneyFund) h.dailyProfitCents else h.totalProfitCents
+                                        val subLabel = if (h.isMoneyFund) "日估 " else "持有 "
+                                        Text(
+                                            text = if (hideAmounts) "${subLabel}****" else "$subLabel${MoneyFormat.formatYuan(subPnl, signed = true)}",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                                            color = chinaPnlColor(subPnl)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            2 -> {
+                // Recurring Bills Segment
                 val currentYm = YearMonth.now().toString()
                 val monthlyFixedExpense = recurringBills
                     .filter { it.enabled && it.type == TransactionType.EXPENSE }
@@ -295,10 +538,7 @@ fun WalletScreen(
                                     )
                                 }
                             }
-                            Button(
-                                onClick = { showAddRecurring = true },
-                                shape = RoundedCornerShape(12.dp)
-                            ) {
+                            Button(onClick = { showAddRecurring = true }, shape = RoundedCornerShape(12.dp)) {
                                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("新增")
@@ -365,20 +605,10 @@ fun WalletScreen(
                                                 TextButton(
                                                     onClick = { onRecordRecurringNow(bill.id) },
                                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                                                ) {
-                                                    Text("记入本月", style = MaterialTheme.typography.labelMedium)
-                                                }
+                                                ) { Text("记入本月", style = MaterialTheme.typography.labelMedium) }
                                             }
-                                            IconButton(
-                                                onClick = { onDeleteRecurringBill(bill.id) },
-                                                modifier = Modifier.size(28.dp)
-                                            ) {
-                                                Icon(
-                                                    Icons.Rounded.DeleteOutline,
-                                                    contentDescription = "删除",
-                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
+                                            IconButton(onClick = { onDeleteRecurringBill(bill.id) }, modifier = Modifier.size(28.dp)) {
+                                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                                             }
                                         }
                                     }
@@ -389,7 +619,7 @@ fun WalletScreen(
                 }
             }
 
-            2 -> {
+            3 -> {
                 // Savings Goals Segment
                 val totalSaved = savingsGoals.sumOf { it.currentAmountCents }
                 val totalTarget = savingsGoals.sumOf { it.targetAmountCents }
@@ -458,11 +688,7 @@ fun WalletScreen(
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(goal.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                                         if (!goal.deadlineDate.isNullOrBlank()) {
-                                            Text(
-                                                "目标日期：${goal.deadlineDate}",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
+                                            Text("目标日期：${goal.deadlineDate}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                     }
                                     Text(
@@ -477,10 +703,7 @@ fun WalletScreen(
                                     progress = { ratio },
                                     color = MaterialTheme.colorScheme.primary,
                                     trackColor = MaterialTheme.colorScheme.surfaceVariant,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(6.dp)
-                                        .clip(RoundedCornerShape(3.dp))
+                                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
                                 )
                                 Spacer(Modifier.height(10.dp))
                                 Row(
@@ -496,16 +719,8 @@ fun WalletScreen(
                                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                         TextButton(onClick = { adjustingGoal = goal to false }) { Text("取出") }
                                         TextButton(onClick = { adjustingGoal = goal to true }) { Text("+ 存入") }
-                                        IconButton(
-                                            onClick = { onDeleteSavingsGoal(goal.id) },
-                                            modifier = Modifier.size(34.dp)
-                                        ) {
-                                            Icon(
-                                                Icons.Rounded.DeleteOutline,
-                                                contentDescription = "删除",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(18.dp)
-                                            )
+                                        IconButton(onClick = { onDeleteSavingsGoal(goal.id) }, modifier = Modifier.size(34.dp)) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                                         }
                                     }
                                 }
@@ -517,20 +732,23 @@ fun WalletScreen(
         }
     }
 
-    // Account Detail BottomSheet
+    // --- Dialogs & Sheets ---
+
     selectedAccountDetail?.let { item ->
         val freshBal = walletSummary.allAccountBalances[item.account.id] ?: item.balanceCents
+        val isWealth = item.account.type == AccountType.INVESTMENT || item.account.id in setOf("acc-yuebao", "acc-lingqiantong")
         val accTx = remember(allTransactions, item.account.id) {
             allTransactions.filter { it.accountId == item.account.id || it.targetAccountId == item.account.id }.take(20)
         }
         AccountDetailSheet(
             account = item.account,
             balanceCents = freshBal,
+            isWealthAccount = isWealth,
             recentTransactions = accTx,
             hideAmounts = hideAmounts,
             onDismiss = { selectedAccountDetail = null },
             onCalibrate = {
-                calibratingAccount = item.copy(balanceCents = freshBal)
+                calibratingAccount = item.copy(balanceCents = freshBal) to isWealth
                 selectedAccountDetail = null
             },
             onTransfer = {
@@ -566,13 +784,14 @@ fun WalletScreen(
         )
     }
 
-    calibratingAccount?.let { item ->
+    calibratingAccount?.let { (item, defaultPnl) ->
         BalanceCalibrateDialog(
             account = item.account,
             currentCents = item.balanceCents,
+            defaultRecordAsProfitLoss = defaultPnl,
             onDismiss = { calibratingAccount = null },
-            onConfirm = { targetCents ->
-                onCalibrateBalance(item.account.id, targetCents)
+            onConfirm = { targetCents, recordAsPnl ->
+                onCalibrateBalance(item.account.id, targetCents, recordAsPnl)
                 calibratingAccount = null
             }
         )
@@ -586,6 +805,52 @@ fun WalletScreen(
             onConfirm = { fromId, toId, cents, note ->
                 onCreateTransfer(fromId, toId, cents, note)
                 showTransferDialog = false
+            }
+        )
+    }
+
+    if (showAddFund) {
+        AddFundHoldingDialog(
+            searchResults = fundSearchResults,
+            onSearch = onSearchFunds,
+            onFetchQuote = onFetchFundQuote,
+            onDismiss = { showAddFund = false },
+            onSave = { h ->
+                onSaveFundHolding(h)
+                showAddFund = false
+            }
+        )
+    }
+
+    selectedFundDetail?.let { h ->
+        FundDetailSheet(
+            holding = h,
+            hideAmounts = hideAmounts,
+            onDismiss = { selectedFundDetail = null },
+            onBuy = {
+                tradingFund = h to true
+                selectedFundDetail = null
+            },
+            onRedeem = {
+                tradingFund = h to false
+                selectedFundDetail = null
+            },
+            onDelete = {
+                onDeleteFundHolding(h.id)
+                selectedFundDetail = null
+            }
+        )
+    }
+
+    tradingFund?.let { (h, isBuy) ->
+        TradeFundDialog(
+            holding = h,
+            isBuy = isBuy,
+            cashAccounts = accounts.filter { it.type != AccountType.CREDIT_CARD },
+            onDismiss = { tradingFund = null },
+            onConfirm = { amtCents, accId ->
+                onTradeFundHolding(h.id, amtCents, isBuy, accId)
+                tradingFund = null
             }
         )
     }
@@ -623,6 +888,14 @@ fun WalletScreen(
             }
         )
     }
+}
+
+/** Chinese fund market convention: positive gain = muted red, negative loss = muted green. */
+@Composable
+private fun chinaPnlColor(cents: Long): Color = when {
+    cents > 0L -> ExpenseRed
+    cents < 0L -> IncomeGreen
+    else -> MaterialTheme.colorScheme.onSurfaceVariant
 }
 
 @Composable
@@ -728,9 +1001,374 @@ private fun AccountGroupCard(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun FundDetailSheet(
+    holding: FundHolding,
+    hideAmounts: Boolean,
+    onDismiss: () -> Unit,
+    onBuy: () -> Unit,
+    onRedeem: () -> Unit,
+    onDelete: () -> Unit
+) {
+    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(holding.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Text(
+                        "${holding.code} · ${if (holding.isMoneyFund) "货币基金" else "最新净值 ${String.format("%.4f", holding.latestNav)} (${holding.latestNavDate})"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                TextButton(onClick = onDelete) { Text("移除", color = ExpenseRed) }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text("当前市值", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    MoneyText(
+                        cents = holding.marketValueCents,
+                        hideAmounts = hideAmounts,
+                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                        splitDecimals = true
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text("持有收益", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    MoneyText(
+                        cents = holding.totalProfitCents,
+                        hideAmounts = hideAmounts,
+                        signed = true,
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = chinaPnlColor(holding.totalProfitCents)
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    "持有份额：${String.format("%.2f", holding.shares)} 份",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    if (holding.isMoneyFund) "7日年化：${String.format("%.2f", holding.dailyChangePct)}%"
+                    else "持仓成本：${String.format("%.4f", holding.costNav)}",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(onClick = onRedeem, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
+                    Text("减仓 / 赎回")
+                }
+                Button(onClick = onBuy, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
+                    Text("加仓 / 定投")
+                }
+            }
+            Spacer(Modifier.height(18.dp))
+        }
+    }
+}
+
+@Composable
+private fun AddFundHoldingDialog(
+    searchResults: List<FundSearchItem>,
+    onSearch: (String) -> Unit,
+    onFetchQuote: (String, (FundQuote?) -> Unit) -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (FundHolding) -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    var selectedQuote by remember { mutableStateOf<FundQuote?>(null) }
+    var loadingQuote by remember { mutableStateOf(false) }
+    var byAmountMode by remember { mutableStateOf(true) } // Default: super easy "持有金额 + 持有收益" mode
+    var amountInput by remember { mutableStateOf("") }
+    var profitInput by remember { mutableStateOf("0") }
+    var sharesInput by remember { mutableStateOf("") }
+    var costNavInput by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("添加基金持仓") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        label = { Text("基金代码或名称") },
+                        placeholder = { Text("如 005827 / 沪深300 / 余额宝") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = {
+                        val trimmed = query.trim()
+                        if (trimmed.matches(Regex("^\\d{6}$"))) {
+                            loadingQuote = true
+                            onFetchQuote(trimmed) { q ->
+                                loadingQuote = false
+                                if (q != null) {
+                                    selectedQuote = q
+                                    costNavInput = if (q.isMoneyFund) "1.0000" else String.format("%.4f", q.latestNavScaled / 10000.0)
+                                }
+                            }
+                        } else {
+                            onSearch(trimmed)
+                        }
+                    }) {
+                        Icon(Icons.Rounded.Search, contentDescription = "查询")
+                    }
+                }
+
+                if (loadingQuote) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(3.dp))
+                }
+
+                if (selectedQuote == null && searchResults.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        searchResults.take(5).forEach { item ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        query = item.code
+                                        loadingQuote = true
+                                        onFetchQuote(item.code) { q ->
+                                            loadingQuote = false
+                                            if (q != null) {
+                                                selectedQuote = q
+                                                costNavInput = if (q.isMoneyFund) "1.0000" else String.format("%.4f", q.latestNavScaled / 10000.0)
+                                            }
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(item.name, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    Text(item.code, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                selectedQuote?.let { q ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Text("${q.name} (${q.code})", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                            val info = if (q.isMoneyFund) {
+                                "货币基金 · 7日年化 ${String.format("%.2f", q.dailyChangePct)}% · 万份收益 ¥${String.format("%.4f", q.tenThousandProfitYuan)}"
+                            } else {
+                                "最新净值 ${String.format("%.4f", q.latestNavScaled / 10000.0)} (${q.navDate}) · 日涨跌 ${if (q.dailyChangePct >= 0) "+" else ""}${String.format("%.2f", q.dailyChangePct)}%"
+                            }
+                            Text(info, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = byAmountMode,
+                            onClick = { byAmountMode = true },
+                            label = { Text("按金额录入（推荐）") }
+                        )
+                        FilterChip(
+                            selected = !byAmountMode,
+                            onClick = { byAmountMode = false },
+                            label = { Text("按份额录入") }
+                        )
+                    }
+
+                    if (byAmountMode) {
+                        OutlinedTextField(
+                            value = amountInput,
+                            onValueChange = { amountInput = it },
+                            label = { Text("当前持有金额（元）") },
+                            prefix = { Text("¥ ") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                        )
+                        if (!q.isMoneyFund) {
+                            OutlinedTextField(
+                                value = profitInput,
+                                onValueChange = { profitInput = it },
+                                label = { Text("持有收益（元，亏损填负数）") },
+                                prefix = { Text("¥ ") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                            )
+                        }
+                    } else {
+                        OutlinedTextField(
+                            value = sharesInput,
+                            onValueChange = { sharesInput = it },
+                            label = { Text("持有份额") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                        )
+                        if (!q.isMoneyFund) {
+                            OutlinedTextField(
+                                value = costNavInput,
+                                onValueChange = { costNavInput = it },
+                                label = { Text("持仓成本单价") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = selectedQuote != null,
+                onClick = {
+                    val q = selectedQuote ?: return@Button
+                    val now = System.currentTimeMillis()
+                    val holding = if (byAmountMode) {
+                        val amt = MoneyFormat.parseToCents(amountInput) ?: return@Button
+                        if (amt <= 0L) return@Button
+                        val pnl = if (q.isMoneyFund) 0L else (MoneyFormat.parseToCents(profitInput) ?: 0L)
+                        FundHolding.fromAmountAndProfit(
+                            id = UuidV7.generate(now),
+                            code = q.code,
+                            name = q.name,
+                            isMoneyFund = q.isMoneyFund,
+                            currentAmountCents = amt,
+                            totalProfitCents = pnl,
+                            latestNavScaled = q.latestNavScaled,
+                            latestNavDate = q.navDate,
+                            dailyChangePct = q.dailyChangePct,
+                            tenThousandProfitYuan = q.tenThousandProfitYuan,
+                            updatedAt = now
+                        )
+                    } else {
+                        val sh = sharesInput.toDoubleOrNull() ?: return@Button
+                        if (sh <= 0.0) return@Button
+                        val costNav = if (q.isMoneyFund) 1.0 else (costNavInput.toDoubleOrNull() ?: (q.latestNavScaled / 10000.0))
+                        val exactCostCents = kotlin.math.round(sh * costNav * 100.0).toLong().coerceAtLeast(0L)
+                        FundHolding(
+                            id = UuidV7.generate(now),
+                            code = q.code,
+                            name = q.name,
+                            isMoneyFund = q.isMoneyFund,
+                            sharesScaled = FundHolding.scale4(sh),
+                            costCents = exactCostCents,
+                            latestNavScaled = q.latestNavScaled,
+                            latestNavDate = q.navDate,
+                            dailyChangePct = q.dailyChangePct,
+                            tenThousandProfitYuan = q.tenThousandProfitYuan,
+                            updatedAt = now
+                        )
+                    }
+                    onSave(holding)
+                }
+            ) { Text("保存") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TradeFundDialog(
+    holding: FundHolding,
+    isBuy: Boolean,
+    cashAccounts: List<Account>,
+    onDismiss: () -> Unit,
+    onConfirm: (Long, String?) -> Unit
+) {
+    var amount by remember { mutableStateOf("") }
+    var linkCash by remember { mutableStateOf(true) }
+    var selectedAccId by remember {
+        mutableStateOf(
+            cashAccounts.firstOrNull { it.id == "acc-alipay" }?.id ?: cashAccounts.firstOrNull()?.id
+        )
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isBuy) "加仓「${holding.name}」" else "减仓/赎回「${holding.name}」") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = amount,
+                    onValueChange = { amount = it },
+                    label = { Text(if (isBuy) "买入金额（元）" else "赎回金额（元）") },
+                    prefix = { Text("¥ ") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        if (isBuy) "同步扣减资金账户余额" else "同步退回资金账户余额",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Switch(checked = linkCash, onCheckedChange = { linkCash = it })
+                }
+                if (linkCash) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        cashAccounts.take(6).forEach { acc ->
+                            FilterChip(
+                                selected = selectedAccId == acc.id,
+                                onClick = { selectedAccId = acc.id },
+                                label = { Text(acc.name) }
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                val cents = MoneyFormat.parseToCents(amount)
+                if (cents != null && cents > 0L) {
+                    onConfirm(cents, if (linkCash) selectedAccId else null)
+                }
+            }) { Text("确认") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 private fun AccountDetailSheet(
     account: Account,
     balanceCents: Long,
+    isWealthAccount: Boolean,
     recentTransactions: List<LedgerTransaction>,
     hideAmounts: Boolean,
     onDismiss: () -> Unit,
@@ -773,7 +1411,7 @@ private fun AccountDetailSheet(
                 OutlinedButton(onClick = onCalibrate, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
                     Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("一键余额校准")
+                    Text(if (isWealthAccount) "更新市值/记收益" else "一键余额校准")
                 }
                 Button(onClick = onTransfer, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) {
                     Icon(Icons.Rounded.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -846,11 +1484,14 @@ private fun AccountEditDialog(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text("账户名称") },
-                    placeholder = { Text("如：招行储蓄卡 / 京东白条") },
+                    placeholder = { Text("如：招行储蓄卡 / 股票证券") },
                     singleLine = true
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(AccountType.WECHAT, AccountType.ALIPAY, AccountType.DEBIT_CARD, AccountType.CREDIT_CARD, AccountType.CASH).forEach { t ->
+                    listOf(
+                        AccountType.WECHAT, AccountType.ALIPAY, AccountType.INVESTMENT,
+                        AccountType.DEBIT_CARD, AccountType.CREDIT_CARD, AccountType.CASH
+                    ).forEach { t ->
                         FilterChip(selected = type == t, onClick = { type = t }, label = { Text(t.label) })
                     }
                 }
@@ -909,6 +1550,7 @@ private fun AccountEditDialog(
                 val icon = when (type) {
                     AccountType.WECHAT -> "wechat"
                     AccountType.ALIPAY -> "alipay"
+                    AccountType.INVESTMENT -> "trending_up"
                     AccountType.DEBIT_CARD -> "bank"
                     AccountType.CREDIT_CARD -> "credit_card"
                     AccountType.CASH -> "cash"
@@ -949,39 +1591,52 @@ private fun AccountEditDialog(
 private fun BalanceCalibrateDialog(
     account: Account,
     currentCents: Long,
+    defaultRecordAsProfitLoss: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: (Long) -> Unit
+    onConfirm: (Long, Boolean) -> Unit
 ) {
     var actualInput by remember { mutableStateOf(MoneyFormat.formatPlainDecimal(currentCents)) }
+    var recordAsPnl by remember { mutableStateOf(defaultRecordAsProfitLoss) }
+    val targetCents = MoneyFormat.parseToCents(actualInput)
+    val previewDelta = if (targetCents != null) targetCents - currentCents else 0L
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("校准「${account.name}」余额") },
+        title = { Text(if (defaultRecordAsProfitLoss) "更新「${account.name}」当前市值" else "校准「${account.name}」余额") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    if (account.type == AccountType.CREDIT_CARD) {
-                        "输入当前花呗/信用卡账面余额（例如还欠 ¥320.50 就填 -320.50）。校准差额不会影响本月支出统计。"
-                    } else {
-                        "直接输入你现在看到的真实余额，系统自动补齐差额且不影响本月收支统计。"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
                 OutlinedTextField(
                     value = actualInput,
                     onValueChange = { actualInput = it },
-                    label = { Text("当前真实余额（元）") },
+                    label = { Text("当前实际金额（元）") },
                     prefix = { Text("¥ ") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
                 )
+                if (account.type != AccountType.CREDIT_CARD) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("将差额记为理财收益 / 亏损", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                            val tip = if (previewDelta != 0L && recordAsPnl) {
+                                if (previewDelta > 0L) "将自动记入「理财收益」+${MoneyFormat.formatYuan(previewDelta)}"
+                                else "将自动记入「理财亏损」-${MoneyFormat.formatYuan(kotlin.math.abs(previewDelta))}"
+                            } else "关闭则仅校准余额，不计入收益统计"
+                            Text(tip, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(checked = recordAsPnl, onCheckedChange = { recordAsPnl = it })
+                    }
+                }
             }
         },
         confirmButton = {
             Button(onClick = {
                 val cents = MoneyFormat.parseToCents(actualInput) ?: return@Button
-                onConfirm(cents)
-            }) { Text("确认校准") }
+                onConfirm(cents, recordAsPnl && account.type != AccountType.CREDIT_CARD)
+            }) { Text("确认更新") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
@@ -1018,7 +1673,7 @@ private fun TransferDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "例如：用支付宝里的钱还花呗 → 选「支付宝」转出到「花呗」，不计入支出且净资产不变。",
+                    "例如：支付宝 → 花呗（还款），或支付宝 → 余额宝/基金，双边余额联动且不重复算支出。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

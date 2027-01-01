@@ -10,11 +10,14 @@ import com.pifu.ledger.ai.PrivacySanitizer
 import com.pifu.ledger.ai.ScreenshotOcrHelper
 import com.pifu.ledger.capture.PifuNotificationListenerService
 import com.pifu.ledger.data.local.SyncConfig
+import com.pifu.ledger.data.remote.FundQuote
+import com.pifu.ledger.data.remote.FundSearchItem
 import com.pifu.ledger.domain.model.Account
 import com.pifu.ledger.domain.model.AccountType
 import com.pifu.ledger.domain.model.CaptureSource
 import com.pifu.ledger.domain.model.Category
 import com.pifu.ledger.domain.model.CategoryRule
+import com.pifu.ledger.domain.model.FundHolding
 import com.pifu.ledger.domain.model.LedgerTransaction
 import com.pifu.ledger.domain.model.RawCaptureInput
 import com.pifu.ledger.domain.model.RecurringBill
@@ -72,6 +75,7 @@ data class MonthSummaryState(
     val grossExpenseCents: Long = 0L,
     val refundedCents: Long = 0L,
     val incomeCents: Long = 0L,
+    val investNetProfitCents: Long = 0L,
     val netBalanceCents: Long = 0L,
     val monthlyBudgetCents: Long = 0L,
     val remainingBudgetCents: Long = 0L,
@@ -86,8 +90,13 @@ data class WalletSummaryState(
     val totalLiabilitiesCents: Long = 0L,
     val netWorthCents: Long = 0L,
     val dailyAccounts: List<AccountBalanceItem> = emptyList(),
+    val wealthAccounts: List<AccountBalanceItem> = emptyList(),
     val bankAccounts: List<AccountBalanceItem> = emptyList(),
     val creditAccounts: List<AccountBalanceItem> = emptyList(),
+    val fundTotalMarketValueCents: Long = 0L,
+    val fundTotalCostCents: Long = 0L,
+    val fundTotalProfitCents: Long = 0L,
+    val fundDailyProfitCents: Long = 0L,
     val allAccountBalances: Map<String, Long> = emptyMap()
 )
 
@@ -141,6 +150,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _ocrBusy = MutableStateFlow(false)
     val ocrBusy: StateFlow<Boolean> = _ocrBusy.asStateFlow()
 
+    private val _isRefreshingFunds = MutableStateFlow(false)
+    val isRefreshingFunds: StateFlow<Boolean> = _isRefreshingFunds.asStateFlow()
+
+    private val _fundSearchResults = MutableStateFlow<List<FundSearchItem>>(emptyList())
+    val fundSearchResults: StateFlow<List<FundSearchItem>> = _fundSearchResults.asStateFlow()
+
     private val _toastMessage = MutableSharedFlow<String>(extraBufferCapacity = 10)
     val toastMessage: SharedFlow<String> = _toastMessage.asSharedFlow()
 
@@ -157,6 +172,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val savingsGoals: StateFlow<List<SavingsGoal>> = ledgerRepo.savingsGoals
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val fundHoldings: StateFlow<List<FundHolding>> = ledgerRepo.fundHoldings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val confirmedTransactions: StateFlow<List<LedgerTransaction>> = ledgerRepo.confirmedTransactions
@@ -204,9 +222,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val walletSummary: StateFlow<WalletSummaryState> = combine(
         confirmedTransactions,
-        accounts
-    ) { allTx, accs ->
-        computeWalletSummary(allTx, accs)
+        accounts,
+        fundHoldings
+    ) { allTx, accs, holdings ->
+        computeWalletSummary(allTx, accs, holdings)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), WalletSummaryState())
 
     init {
@@ -284,11 +303,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun calibrateAccountBalance(accountId: String, targetActualCents: Long) {
+    fun calibrateAccountBalance(accountId: String, targetActualCents: Long, recordAsProfitLoss: Boolean = false) {
         viewModelScope.launch {
             val current = walletSummary.value.allAccountBalances[accountId] ?: 0L
-            ledgerRepo.calibrateAccountBalance(accountId, current, targetActualCents)
-            _toastMessage.tryEmit("余额校准完成（不计入收支）")
+            val delta = ledgerRepo.updateWealthMarketValue(accountId, current, targetActualCents, recordAsProfitLoss)
+            val msg = when {
+                delta == 0L -> "余额已一致，无需更新"
+                recordAsProfitLoss && delta > 0L -> "已更新市值，记入理财收益 +${com.pifu.ledger.domain.model.MoneyFormat.formatYuan(delta)}"
+                recordAsProfitLoss && delta < 0L -> "已更新市值，记入理财亏损 -${com.pifu.ledger.domain.model.MoneyFormat.formatYuan(kotlin.math.abs(delta))}"
+                else -> "余额校准完成（不计入收支）"
+            }
+            _toastMessage.tryEmit(msg)
+        }
+    }
+
+    // --- Fund Holdings & Live Quotes ---
+
+    fun searchFunds(keyword: String) {
+        viewModelScope.launch {
+            val res = ledgerRepo.fundQuoteClient.searchFunds(keyword)
+            res.fold(
+                onSuccess = { list ->
+                    _fundSearchResults.value = list
+                    if (list.isEmpty()) _toastMessage.tryEmit("未找到匹配基金，可尝试输入 6 位基金代码")
+                },
+                onFailure = { _toastMessage.tryEmit("搜索失败：${it.message}") }
+            )
+        }
+    }
+
+    fun clearFundSearch() {
+        _fundSearchResults.value = emptyList()
+    }
+
+    fun fetchSingleFundQuote(code: String, onResult: (FundQuote?) -> Unit) {
+        viewModelScope.launch {
+            val res = ledgerRepo.fundQuoteClient.fetchBatchQuotes(listOf(code))
+            val q = res.getOrNull()?.get(code.trim())
+            if (q == null) {
+                _toastMessage.tryEmit("未查询到代码 $code 的净值")
+            }
+            onResult(q)
+        }
+    }
+
+    fun saveFundHolding(holding: FundHolding) {
+        viewModelScope.launch {
+            ledgerRepo.saveFundHolding(holding)
+            _toastMessage.tryEmit("已保存基金「${holding.name}」")
+        }
+    }
+
+    fun tradeFundHolding(holdingId: String, amountCents: Long, isBuy: Boolean, cashAccountId: String?) {
+        viewModelScope.launch {
+            ledgerRepo.tradeFundHolding(holdingId, amountCents, isBuy, cashAccountId)
+            _toastMessage.tryEmit(if (isBuy) "已记录加仓" else "已记录减仓/赎回")
+        }
+    }
+
+    fun deleteFundHolding(holdingId: String) {
+        viewModelScope.launch {
+            ledgerRepo.deleteFundHolding(holdingId)
+            _toastMessage.tryEmit("已移除基金持仓")
+        }
+    }
+
+    fun refreshAllFunds() {
+        viewModelScope.launch {
+            _isRefreshingFunds.value = true
+            val res = ledgerRepo.refreshAllFundQuotes()
+            _isRefreshingFunds.value = false
+            _toastMessage.tryEmit(
+                res.fold(
+                    { cnt -> if (cnt > 0) "已刷新 $cnt 只基金最新净值" else "当前暂无基金持仓" },
+                    { "净值刷新失败：${it.message}" }
+                )
+            )
         }
     }
 
@@ -724,7 +814,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             dt.year == ym.year && dt.monthValue == ym.monthValue
         }
 
-        val countableExpenses = monthTx.filter { it.type == TransactionType.EXPENSE && !it.excludeFromStats }
+        val investGain = monthTx.filter { it.categoryId == "cat-invest-gain" && !it.excludeFromStats }.sumOf { it.amountCents }
+        val investLoss = monthTx.filter { it.categoryId == "cat-invest-loss" && !it.excludeFromStats }.sumOf { it.amountCents }
+        val investNet = investGain - investLoss
+
+        // Daily living expenses exclude investment fluctuation losses so food/living budgets stay accurate
+        val countableExpenses = monthTx.filter {
+            it.type == TransactionType.EXPENSE && !it.excludeFromStats && it.categoryId != "cat-invest-loss"
+        }
         val grossExpense = countableExpenses.sumOf { it.amountCents }
         val refunded = monthTx.filter { it.isRefund && !it.excludeFromStats }.sumOf { it.amountCents }
         val netExpense = maxOf(0L, grossExpense - refunded)
@@ -790,7 +887,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             grossExpenseCents = grossExpense,
             refundedCents = refunded,
             incomeCents = income,
-            netBalanceCents = income - netExpense,
+            investNetProfitCents = investNet,
+            netBalanceCents = income - netExpense - investLoss,
             monthlyBudgetCents = monthlyBudgetCents,
             remainingBudgetCents = remainingBudget,
             dailyAllowanceCents = dailyAllowance,
@@ -802,25 +900,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun computeWalletSummary(
         allTx: List<LedgerTransaction>,
-        accounts: List<Account>
+        accounts: List<Account>,
+        holdings: List<FundHolding>
     ): WalletSummaryState {
         val balanceDelta = mutableMapOf<String, Long>()
         val txCountMap = mutableMapOf<String, Int>()
         for (tx in allTx) {
             val accId = tx.accountId
-            if (accId != null) {
-                txCountMap[accId] = (txCountMap[accId] ?: 0) + 1
-                when (tx.type) {
-                    TransactionType.EXPENSE -> balanceDelta[accId] = (balanceDelta[accId] ?: 0L) - tx.amountCents
-                    TransactionType.INCOME -> balanceDelta[accId] = (balanceDelta[accId] ?: 0L) + tx.amountCents
-                    TransactionType.TRANSFER -> {
+            when (tx.type) {
+                TransactionType.EXPENSE -> if (accId != null) {
+                    txCountMap[accId] = (txCountMap[accId] ?: 0) + 1
+                    balanceDelta[accId] = (balanceDelta[accId] ?: 0L) - tx.amountCents
+                }
+                TransactionType.INCOME -> if (accId != null) {
+                    txCountMap[accId] = (txCountMap[accId] ?: 0) + 1
+                    balanceDelta[accId] = (balanceDelta[accId] ?: 0L) + tx.amountCents
+                }
+                TransactionType.TRANSFER -> {
+                    if (accId != null) {
+                        txCountMap[accId] = (txCountMap[accId] ?: 0) + 1
                         balanceDelta[accId] = (balanceDelta[accId] ?: 0L) - tx.amountCents
-                        tx.targetAccountId?.let { target ->
-                            balanceDelta[target] = (balanceDelta[target] ?: 0L) + tx.amountCents
-                            txCountMap[target] = (txCountMap[target] ?: 0) + 1
-                        }
                     }
-                    TransactionType.ADJUSTMENT -> balanceDelta[accId] = (balanceDelta[accId] ?: 0L) + tx.amountCents
+                    tx.targetAccountId?.let { target ->
+                        balanceDelta[target] = (balanceDelta[target] ?: 0L) + tx.amountCents
+                        txCountMap[target] = (txCountMap[target] ?: 0) + 1
+                    }
+                }
+                TransactionType.ADJUSTMENT -> if (accId != null) {
+                    txCountMap[accId] = (txCountMap[accId] ?: 0) + 1
+                    balanceDelta[accId] = (balanceDelta[accId] ?: 0L) + tx.amountCents
                 }
             }
         }
@@ -830,7 +938,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             AccountBalanceItem(acc, bal, txCountMap[acc.id] ?: 0)
         }
 
-        var assets = 0L
+        val fundMarketValue = holdings.sumOf { it.marketValueCents }
+        val fundCost = holdings.sumOf { it.costCents }
+        val fundProfit = fundMarketValue - fundCost
+        val fundDailyProfit = holdings.sumOf { it.dailyProfitCents }
+
+        var assets = fundMarketValue
         var liabilities = 0L
         for (item in items) {
             if (!item.account.includeInNetWorth) continue
@@ -841,13 +954,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val wealthIds = setOf("acc-yuebao", "acc-lingqiantong")
+        val wealthItems = items.filter { it.account.type == AccountType.INVESTMENT || it.account.id in wealthIds }
+        val dailyItems = items.filter {
+            it.account.id !in wealthIds &&
+                it.account.type in setOf(AccountType.WECHAT, AccountType.ALIPAY, AccountType.CASH, AccountType.OTHER)
+        }
+
         return WalletSummaryState(
             totalAssetsCents = assets,
             totalLiabilitiesCents = liabilities,
             netWorthCents = assets - liabilities,
-            dailyAccounts = items.filter { it.account.type in setOf(AccountType.WECHAT, AccountType.ALIPAY, AccountType.CASH, AccountType.OTHER) },
+            dailyAccounts = dailyItems,
+            wealthAccounts = wealthItems,
             bankAccounts = items.filter { it.account.type == AccountType.DEBIT_CARD },
             creditAccounts = items.filter { it.account.type == AccountType.CREDIT_CARD },
+            fundTotalMarketValueCents = fundMarketValue,
+            fundTotalCostCents = fundCost,
+            fundTotalProfitCents = fundProfit,
+            fundDailyProfitCents = fundDailyProfit,
             allAccountBalances = items.associate { it.account.id to it.balanceCents }
         )
     }

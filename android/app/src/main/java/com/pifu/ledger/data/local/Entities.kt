@@ -8,6 +8,7 @@ import com.pifu.ledger.domain.model.AccountType
 import com.pifu.ledger.domain.model.CaptureSource
 import com.pifu.ledger.domain.model.Category
 import com.pifu.ledger.domain.model.CategoryRule
+import com.pifu.ledger.domain.model.FundHolding
 import com.pifu.ledger.domain.model.LedgerTransaction
 import com.pifu.ledger.domain.model.RecurringBill
 import com.pifu.ledger.domain.model.ReviewStatus
@@ -125,6 +126,26 @@ data class SavingsGoalEntity(
     val currentAmountCents: Long = 0L,
     val deadlineDate: String? = null,
     val iconKey: String = "savings",
+    val note: String = "",
+    val updatedAt: Long,
+    val deletedAt: Long? = null
+)
+
+@Entity(
+    tableName = "fund_holdings",
+    indices = [Index(value = ["code"])]
+)
+data class FundHoldingEntity(
+    @PrimaryKey val id: String,
+    val code: String,
+    val name: String,
+    val isMoneyFund: Boolean = false,
+    val sharesScaled: Long,
+    val costCents: Long,
+    val latestNavScaled: Long,
+    val latestNavDate: String = "",
+    val dailyChangePct: Double = 0.0,
+    val tenThousandProfitYuan: Double = 0.0,
     val note: String = "",
     val updatedAt: Long,
     val deletedAt: Long? = null
@@ -340,6 +361,38 @@ fun SavingsGoal.toEntity() = SavingsGoalEntity(
     currentAmountCents = currentAmountCents,
     deadlineDate = deadlineDate,
     iconKey = iconKey,
+    note = note,
+    updatedAt = updatedAt,
+    deletedAt = deletedAt
+)
+
+fun FundHoldingEntity.toDomain() = FundHolding(
+    id = id,
+    code = code,
+    name = name,
+    isMoneyFund = isMoneyFund,
+    sharesScaled = sharesScaled,
+    costCents = costCents,
+    latestNavScaled = latestNavScaled,
+    latestNavDate = latestNavDate,
+    dailyChangePct = dailyChangePct,
+    tenThousandProfitYuan = tenThousandProfitYuan,
+    note = note,
+    updatedAt = updatedAt,
+    deletedAt = deletedAt
+)
+
+fun FundHolding.toEntity() = FundHoldingEntity(
+    id = id,
+    code = code,
+    name = name,
+    isMoneyFund = isMoneyFund,
+    sharesScaled = sharesScaled,
+    costCents = costCents,
+    latestNavScaled = latestNavScaled,
+    latestNavDate = latestNavDate,
+    dailyChangePct = dailyChangePct,
+    tenThousandProfitYuan = tenThousandProfitYuan,
     note = note,
     updatedAt = updatedAt,
     deletedAt = deletedAt

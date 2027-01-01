@@ -40,6 +40,7 @@ class WeChatNotificationParser : BillParser {
 
         val isWeChatPayRelated = input.title.contains("微信支付") ||
             input.title.contains("微信收款") ||
+            input.title.contains("理财通") ||
             input.content.contains("微信支付") ||
             input.content.contains("支付凭证") ||
             input.content.contains("收款到账") ||
@@ -47,22 +48,33 @@ class WeChatNotificationParser : BillParser {
             input.content.contains("零钱通") ||
             input.content.contains("零钱提现") ||
             input.content.contains("退款到账") ||
-            input.content.contains("转账退还")
+            input.content.contains("转账退还") ||
+            input.content.contains("理财通")
 
         if (!isWeChatPayRelated || ParserUtils.isNoiseMessage(full)) return null
 
         val amountCents = ParserUtils.extractAmountCents(full, amountPatterns) ?: return null
 
         val isRefund = full.contains("退款") || full.contains("退还") || full.contains("退回")
+        val isWealthYield = (full.contains("零钱通") || full.contains("理财通")) &&
+            (full.contains("收益") || full.contains("分红"))
+        val isFundBuy = (full.contains("理财通") || full.contains("基金")) &&
+            (full.contains("买入") || full.contains("申购") || full.contains("定投"))
+        val isFundRedeem = (full.contains("理财通") || full.contains("基金")) &&
+            (full.contains("赎回") || full.contains("卖出") || full.contains("取出"))
         val isLingqiantongIn = full.contains("零钱通转入") || full.contains("转入零钱通")
         val isLingqiantongOut = full.contains("零钱通转出") || full.contains("转出零钱通")
         val isWithdraw = full.contains("零钱提现")
         val isRecharge = full.contains("零钱充值")
         val isCreditRepay = full.contains("信用卡还款")
-        val isTransfer = isLingqiantongIn || isLingqiantongOut || isWithdraw || isRecharge || isCreditRepay
+        val isTransfer = !isWealthYield && (
+            isFundBuy || isFundRedeem || isLingqiantongIn || isLingqiantongOut ||
+                isWithdraw || isRecharge || isCreditRepay
+            )
 
         val isIncome = !isTransfer && (
-            isRefund ||
+            isWealthYield ||
+                isRefund ||
                 full.contains("收款到账") ||
                 full.contains("二维码收款") ||
                 full.contains("已收钱") ||
@@ -77,6 +89,9 @@ class WeChatNotificationParser : BillParser {
 
         val cardLast4 = ParserUtils.extractCardLast4(full)
         val (accountHint, targetAccountHint) = when {
+            isWealthYield -> (if (full.contains("零钱通")) "零钱通" else "基金账户") to null
+            isFundBuy -> (if (cardLast4 != null) "银行卡($cardLast4)" else "微信零钱") to "基金账户"
+            isFundRedeem -> "基金账户" to (if (cardLast4 != null) "银行卡($cardLast4)" else "微信零钱")
             isLingqiantongIn -> (if (cardLast4 != null) "银行卡($cardLast4)" else "微信零钱") to "零钱通"
             isLingqiantongOut -> "零钱通" to (if (cardLast4 != null) "银行卡($cardLast4)" else "微信零钱")
             isWithdraw -> "微信零钱" to (if (cardLast4 != null) "银行卡($cardLast4)" else "银行卡")
@@ -88,6 +103,9 @@ class WeChatNotificationParser : BillParser {
         val merchant = merchantPatterns.firstNotNullOfOrNull { it.find(full)?.groupValues?.getOrNull(1) }
             ?.let { ParserUtils.cleanMerchant(it, "微信消费") }
             ?: when {
+                isWealthYield -> if (full.contains("零钱通")) "零钱通收益" else "理财通收益"
+                isFundBuy -> "基金/理财通买入"
+                isFundRedeem -> "基金/理财通赎回"
                 isRefund -> "微信退款"
                 isLingqiantongIn -> "转入零钱通"
                 isLingqiantongOut -> "零钱通转出"

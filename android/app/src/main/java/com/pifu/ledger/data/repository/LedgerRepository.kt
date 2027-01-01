@@ -5,6 +5,7 @@ import com.pifu.ledger.ai.AiLedgerClient
 import com.pifu.ledger.data.local.AccountEntity
 import com.pifu.ledger.data.local.CategoryEntity
 import com.pifu.ledger.data.local.DefaultSeedData
+import com.pifu.ledger.data.local.FundHoldingEntity
 import com.pifu.ledger.data.local.PifuDatabase
 import com.pifu.ledger.data.local.PreferencesStore
 import com.pifu.ledger.data.local.RawEventEntity
@@ -14,6 +15,7 @@ import com.pifu.ledger.data.local.SavingsGoalEntity
 import com.pifu.ledger.data.local.TransactionEntity
 import com.pifu.ledger.data.local.toDomain
 import com.pifu.ledger.data.local.toEntity
+import com.pifu.ledger.data.remote.FundQuoteClient
 import com.pifu.ledger.domain.dedup.DedupDecision
 import com.pifu.ledger.domain.dedup.DedupEngine
 import com.pifu.ledger.domain.model.Account
@@ -21,6 +23,7 @@ import com.pifu.ledger.domain.model.AccountType
 import com.pifu.ledger.domain.model.CaptureSource
 import com.pifu.ledger.domain.model.Category
 import com.pifu.ledger.domain.model.CategoryRule
+import com.pifu.ledger.domain.model.FundHolding
 import com.pifu.ledger.domain.model.LedgerTransaction
 import com.pifu.ledger.domain.model.RawCaptureInput
 import com.pifu.ledger.domain.model.RecurringBill
@@ -60,7 +63,7 @@ data class CsvImportSummary(
 
 @Serializable
 data class LocalBackupSnapshot(
-    val schemaVersion: Int = 2,
+    val schemaVersion: Int = 3,
     val exportedAt: Long,
     val monthlyBudgetCents: Long = 0L,
     val accounts: List<BackupAccount> = emptyList(),
@@ -68,7 +71,25 @@ data class LocalBackupSnapshot(
     val rules: List<BackupRule> = emptyList(),
     val transactions: List<BackupTransaction> = emptyList(),
     val recurringBills: List<BackupRecurringBill> = emptyList(),
-    val savingsGoals: List<BackupSavingsGoal> = emptyList()
+    val savingsGoals: List<BackupSavingsGoal> = emptyList(),
+    val fundHoldings: List<BackupFundHolding> = emptyList()
+)
+
+@Serializable
+data class BackupFundHolding(
+    val id: String,
+    val code: String,
+    val name: String,
+    val isMoneyFund: Boolean = false,
+    val sharesScaled: Long,
+    val costCents: Long,
+    val latestNavScaled: Long,
+    val latestNavDate: String = "",
+    val dailyChangePct: Double = 0.0,
+    val tenThousandProfitYuan: Double = 0.0,
+    val note: String = "",
+    val updatedAt: Long,
+    val deletedAt: Long? = null
 )
 
 @Serializable
@@ -179,6 +200,7 @@ class LedgerRepository(
     private val dedupEngine: DedupEngine = DedupEngine(),
     private val ruleEngine: RuleEngine = RuleEngine(),
     val aiClient: AiLedgerClient = AiLedgerClient(),
+    val fundQuoteClient: FundQuoteClient = FundQuoteClient(),
     private val onLocalMutation: () -> Unit = {}
 ) {
     private val aiScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -201,23 +223,18 @@ class LedgerRepository(
     val rules: Flow<List<CategoryRule>> = db.ruleDao().observeActive().map { it.map { e -> e.toDomain() } }
     val recurringBills: Flow<List<RecurringBill>> = db.recurringBillDao().observeActive().map { it.map { e -> e.toDomain() } }
     val savingsGoals: Flow<List<SavingsGoal>> = db.savingsGoalDao().observeActive().map { it.map { e -> e.toDomain() } }
+    val fundHoldings: Flow<List<FundHolding>> = db.fundHoldingDao().observeActive().map { it.map { e -> e.toDomain() } }
 
     suspend fun ensureSeeded() {
-        val existingAccs = db.accountDao().getActive()
-        if (existingAccs.isEmpty()) {
-            db.accountDao().upsertAll(DefaultSeedData.defaultAccounts())
-        } else {
-            // Ensure Lingqiantong & Yu'ebao exist for upgraded users too
-            val existingIds = existingAccs.map { it.id }.toSet()
-            val missing = DefaultSeedData.defaultAccounts().filter { it.id !in existingIds && it.id in setOf("acc-lingqiantong", "acc-yuebao") }
-            if (missing.isNotEmpty()) db.accountDao().upsertAll(missing)
+        val allAccIds = db.accountDao().getAll().map { it.id }.toSet()
+        val missingAccs = DefaultSeedData.defaultAccounts().filter { it.id !in allAccIds }
+        if (missingAccs.isNotEmpty()) {
+            db.accountDao().upsertAll(missingAccs)
         }
-        if (db.categoryDao().getActive().isEmpty()) {
-            db.categoryDao().upsertAll(DefaultSeedData.defaultCategories())
-        } else {
-            val catIds = db.categoryDao().getActive().map { it.id }.toSet()
-            val missing = DefaultSeedData.defaultCategories().filter { it.id !in catIds && it.id == "cat-adjust" }
-            if (missing.isNotEmpty()) db.categoryDao().upsertAll(missing)
+        val allCatIds = db.categoryDao().getAll().map { it.id }.toSet()
+        val missingCats = DefaultSeedData.defaultCategories().filter { it.id !in allCatIds }
+        if (missingCats.isNotEmpty()) {
+            db.categoryDao().upsertAll(missingCats)
         }
         val allExistingRuleIds = db.ruleDao().getAll().map { it.id }.toSet()
         val missingRules = DefaultSeedData.defaultRules().filter { it.id !in allExistingRuleIds }
@@ -578,26 +595,195 @@ class LedgerRepository(
      * the real-world balance immediately without affecting monthly expense/income charts.
      */
     suspend fun calibrateAccountBalance(accountId: String, currentComputedCents: Long, targetActualCents: Long) {
+        updateWealthMarketValue(accountId, currentComputedCents, targetActualCents, recordAsProfitLoss = false)
+    }
+
+    /**
+     * Updates a wallet/wealth account (e.g. Yu'ebao, Lingqiantong, Investment) to its real-world
+     * market value. When recordAsProfitLoss is true, the delta is booked as 理财收益 or 理财亏损
+     * so monthly investment P&L is tracked accurately without manual daily entries.
+     */
+    suspend fun updateWealthMarketValue(
+        accountId: String,
+        currentComputedCents: Long,
+        targetActualCents: Long,
+        recordAsProfitLoss: Boolean
+    ): Long {
         val delta = targetActualCents - currentComputedCents
-        if (delta == 0L) return
+        if (delta == 0L) return 0L
         val now = System.currentTimeMillis()
         val accName = db.accountDao().getById(accountId)?.name ?: "账户"
-        val tx = LedgerTransaction(
-            id = UuidV7.generate(now),
-            type = TransactionType.ADJUSTMENT,
-            amountCents = delta,
-            occurredAt = now,
-            merchant = "余额校准 · $accName",
-            note = "校准后余额 ¥${com.pifu.ledger.domain.model.MoneyFormat.formatPlainDecimal(targetActualCents)}",
-            categoryId = "cat-adjust",
-            accountId = accountId,
-            source = CaptureSource.MANUAL,
-            reviewStatus = ReviewStatus.CONFIRMED,
-            excludeFromStats = true,
-            updatedAt = now
-        )
+        val tx = if (recordAsProfitLoss) {
+            if (delta > 0L) {
+                LedgerTransaction(
+                    id = UuidV7.generate(now),
+                    type = TransactionType.INCOME,
+                    amountCents = delta,
+                    occurredAt = now,
+                    merchant = "$accName 收益",
+                    note = "市值更新至 ¥${com.pifu.ledger.domain.model.MoneyFormat.formatPlainDecimal(targetActualCents)}",
+                    categoryId = "cat-invest-gain",
+                    accountId = accountId,
+                    source = CaptureSource.MANUAL,
+                    reviewStatus = ReviewStatus.CONFIRMED,
+                    excludeFromStats = false,
+                    updatedAt = now
+                )
+            } else {
+                LedgerTransaction(
+                    id = UuidV7.generate(now),
+                    type = TransactionType.EXPENSE,
+                    amountCents = kotlin.math.abs(delta),
+                    occurredAt = now,
+                    merchant = "$accName 浮动亏损",
+                    note = "市值更新至 ¥${com.pifu.ledger.domain.model.MoneyFormat.formatPlainDecimal(targetActualCents)}",
+                    categoryId = "cat-invest-loss",
+                    accountId = accountId,
+                    source = CaptureSource.MANUAL,
+                    reviewStatus = ReviewStatus.CONFIRMED,
+                    excludeFromStats = false,
+                    updatedAt = now
+                )
+            }
+        } else {
+            LedgerTransaction(
+                id = UuidV7.generate(now),
+                type = TransactionType.ADJUSTMENT,
+                amountCents = delta,
+                occurredAt = now,
+                merchant = "余额校准 · $accName",
+                note = "校准后余额 ¥${com.pifu.ledger.domain.model.MoneyFormat.formatPlainDecimal(targetActualCents)}",
+                categoryId = "cat-adjust",
+                accountId = accountId,
+                source = CaptureSource.MANUAL,
+                reviewStatus = ReviewStatus.CONFIRMED,
+                excludeFromStats = true,
+                updatedAt = now
+            )
+        }
         db.transactionDao().upsert(tx.toEntity(dirty = true))
         onLocalMutation()
+        return delta
+    }
+
+    // --- Fund Holdings & Live NAV Refresh ---
+
+    suspend fun saveFundHolding(holding: FundHolding) {
+        val now = System.currentTimeMillis()
+        db.fundHoldingDao().upsert(holding.copy(updatedAt = now).toEntity())
+    }
+
+    suspend fun deleteFundHolding(holdingId: String) {
+        val entity = db.fundHoldingDao().getById(holdingId) ?: return
+        val now = System.currentTimeMillis()
+        db.fundHoldingDao().upsert(entity.copy(deletedAt = now, updatedAt = now))
+    }
+
+    /**
+     * Adjusts a fund holding's shares by buy/redeem amount (at latest NAV) and optionally
+     * books a corresponding cash transfer so bank/Alipay wallet balance stays accurate.
+     */
+    suspend fun tradeFundHolding(
+        holdingId: String,
+        amountCents: Long,
+        isBuy: Boolean,
+        cashAccountId: String?
+    ) {
+        if (amountCents <= 0L) return
+        val holding = db.fundHoldingDao().getById(holdingId)?.toDomain() ?: return
+        val nav = if (holding.isMoneyFund || holding.latestNavScaled <= 0L) 10000L else holding.latestNavScaled
+        val deltaSharesScaled = java.math.BigDecimal(amountCents)
+            .multiply(java.math.BigDecimal(1_000_000L))
+            .divide(java.math.BigDecimal(nav), 0, java.math.RoundingMode.HALF_UP)
+            .longValueExact()
+
+        val oldCostCents = holding.costCents
+        val newSharesScaled = if (isBuy) {
+            holding.sharesScaled + deltaSharesScaled
+        } else {
+            (holding.sharesScaled - deltaSharesScaled).coerceAtLeast(0L)
+        }
+
+        val newCostCents = if (isBuy) {
+            oldCostCents + amountCents
+        } else if (holding.sharesScaled > 0L) {
+            (oldCostCents.toDouble() * (newSharesScaled.toDouble() / holding.sharesScaled.toDouble())).toLong().coerceAtLeast(0L)
+        } else 0L
+
+        val now = System.currentTimeMillis()
+        db.fundHoldingDao().upsert(
+            holding.copy(
+                sharesScaled = newSharesScaled,
+                costCents = newCostCents,
+                updatedAt = now
+            ).toEntity()
+        )
+
+        if (!cashAccountId.isNullOrBlank()) {
+            // Adjust the cash wallet via an excluded transfer against the fund virtual ledger
+            val cashName = db.accountDao().getById(cashAccountId)?.name ?: "资金账户"
+            val tx = if (isBuy) {
+                LedgerTransaction(
+                    id = UuidV7.generate(now),
+                    type = TransactionType.TRANSFER,
+                    amountCents = amountCents,
+                    occurredAt = now,
+                    merchant = "加仓 ${holding.name}",
+                    note = "从 $cashName 买入基金(${holding.code})",
+                    categoryId = "cat-transfer",
+                    accountId = cashAccountId,
+                    targetAccountId = null, // Fund value is tracked live in fund_holdings to prevent double-counting
+                    source = CaptureSource.MANUAL,
+                    reviewStatus = ReviewStatus.CONFIRMED,
+                    excludeFromStats = true,
+                    updatedAt = now
+                )
+            } else {
+                LedgerTransaction(
+                    id = UuidV7.generate(now),
+                    type = TransactionType.TRANSFER,
+                    amountCents = amountCents,
+                    occurredAt = now,
+                    merchant = "赎回 ${holding.name}",
+                    note = "基金(${holding.code})赎回至 $cashName",
+                    categoryId = "cat-transfer",
+                    accountId = null,
+                    targetAccountId = cashAccountId,
+                    source = CaptureSource.MANUAL,
+                    reviewStatus = ReviewStatus.CONFIRMED,
+                    excludeFromStats = true,
+                    updatedAt = now
+                )
+            }
+            db.transactionDao().upsert(tx.toEntity(dirty = true))
+            onLocalMutation()
+        }
+    }
+
+    suspend fun refreshAllFundQuotes(): Result<Int> {
+        val holdings = db.fundHoldingDao().getActive().map { it.toDomain() }
+        if (holdings.isEmpty()) return Result.success(0)
+        val res = fundQuoteClient.fetchBatchQuotes(holdings.map { it.code })
+        return res.map { quotes ->
+            val now = System.currentTimeMillis()
+            var updated = 0
+            for (h in holdings) {
+                val q = quotes[h.code] ?: continue
+                db.fundHoldingDao().upsert(
+                    h.copy(
+                        name = q.name.ifBlank { h.name },
+                        isMoneyFund = q.isMoneyFund,
+                        latestNavScaled = q.latestNavScaled,
+                        latestNavDate = q.navDate,
+                        dailyChangePct = q.dailyChangePct,
+                        tenThousandProfitYuan = q.tenThousandProfitYuan,
+                        updatedAt = now
+                    ).toEntity()
+                )
+                updated++
+            }
+            updated
+        }
     }
 
     /**
@@ -796,6 +982,13 @@ class LedgerRepository(
                     it.id, it.name, it.targetAmountCents, it.currentAmountCents,
                     it.deadlineDate, it.iconKey, it.note, it.updatedAt, it.deletedAt
                 )
+            },
+            fundHoldings = db.fundHoldingDao().getActive().map {
+                BackupFundHolding(
+                    it.id, it.code, it.name, it.isMoneyFund, it.sharesScaled, it.costCents,
+                    it.latestNavScaled, it.latestNavDate, it.dailyChangePct, it.tenThousandProfitYuan,
+                    it.note, it.updatedAt, it.deletedAt
+                )
             }
         )
         return backupJson.encodeToString(snapshot)
@@ -853,6 +1046,15 @@ class LedgerRepository(
                 SavingsGoalEntity(
                     it.id, it.name, it.targetAmountCents, it.currentAmountCents,
                     it.deadlineDate, it.iconKey, it.note, it.updatedAt, it.deletedAt
+                )
+            })
+        }
+        if (snap.fundHoldings.isNotEmpty()) {
+            db.fundHoldingDao().upsertAll(snap.fundHoldings.map {
+                FundHoldingEntity(
+                    it.id, it.code, it.name, it.isMoneyFund, it.sharesScaled, it.costCents,
+                    it.latestNavScaled, it.latestNavDate, it.dailyChangePct, it.tenThousandProfitYuan,
+                    it.note, it.updatedAt, it.deletedAt
                 )
             })
         }
