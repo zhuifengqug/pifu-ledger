@@ -23,8 +23,8 @@ android {
         applicationId = "com.pifu.ledger"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.4.1"
 
         buildConfigField("String", "DEFAULT_GITHUB_REPO", "\"zhuifengqug/pifu-ledger\"")
         buildConfigField("String", "DEFAULT_AI_BASE_URL", "\"https://api-a6api.asia\"")

@@ -95,4 +95,59 @@ class RuleEngineTest {
         assertTrue(res.excludeFromStats)
         assertEquals(ReviewStatus.CONFIRMED, res.reviewStatus)
     }
+
+    @Test
+    fun genericWeChatAndAlipayPaymentsRespectCustomDefaultAccounts() {
+        val accountsWithLiquid = accounts + listOf(
+            Account("acc-lingqiantong", "零钱通", AccountType.WECHAT)
+        )
+        // Generic WeChat notification omitting payment channel -> uses custom default (零钱通 or bank card!)
+        val wxGeneric = ParsedBill(
+            type = TransactionType.EXPENSE,
+            amountCents = 1890L,
+            occurredAt = 1000L,
+            merchant = "瑞幸咖啡",
+            source = CaptureSource.WECHAT_NOTIFICATION,
+            accountHint = null
+        )
+        val wxRes = engine.classify(
+            bill = wxGeneric,
+            rawText = "向瑞幸咖啡付款18.90元",
+            rules = rules,
+            accounts = accountsWithLiquid,
+            fallbackCategoryId = "cat-other",
+            defaultWeChatAccountId = "acc-lingqiantong"
+        )
+        assertEquals("acc-lingqiantong", wxRes.accountId)
+
+        // Generic WeChat set to bank card default -> charges bank card!
+        val wxCardRes = engine.classify(
+            bill = wxGeneric,
+            rawText = "向瑞幸咖啡付款18.90元",
+            rules = rules,
+            accounts = accountsWithLiquid,
+            fallbackCategoryId = "cat-other",
+            defaultWeChatAccountId = "acc-cmb"
+        )
+        assertEquals("acc-cmb", wxCardRes.accountId)
+
+        // Explicit 花呗 in Alipay overrides user default 余额宝
+        val aliExplicitHuabei = ParsedBill(
+            type = TransactionType.EXPENSE,
+            amountCents = 4500L,
+            occurredAt = 1000L,
+            merchant = "花呗消费",
+            source = CaptureSource.ALIPAY_NOTIFICATION,
+            accountHint = "花呗"
+        )
+        val aliRes = engine.classify(
+            bill = aliExplicitHuabei,
+            rawText = "花呗付款45元",
+            rules = rules,
+            accounts = accountsWithLiquid,
+            fallbackCategoryId = "cat-other",
+            defaultAlipayAccountId = "acc-yuebao"
+        )
+        assertEquals("acc-huabei", aliRes.accountId)
+    }
 }

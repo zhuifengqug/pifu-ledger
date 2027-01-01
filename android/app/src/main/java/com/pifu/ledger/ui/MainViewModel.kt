@@ -89,6 +89,7 @@ data class WalletSummaryState(
     val totalAssetsCents: Long = 0L,
     val totalLiabilitiesCents: Long = 0L,
     val netWorthCents: Long = 0L,
+    val liquidCashCents: Long = 0L,
     val dailyAccounts: List<AccountBalanceItem> = emptyList(),
     val wealthAccounts: List<AccountBalanceItem> = emptyList(),
     val bankAccounts: List<AccountBalanceItem> = emptyList(),
@@ -387,6 +388,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ledgerRepo.createTransfer(fromAccountId, toAccountId, amountCents, note)
             _toastMessage.tryEmit("互转/还款已记录")
         }
+    }
+
+    fun updateDefaultPaymentAccounts(wechatAccountId: String, alipayAccountId: String) {
+        prefs.updateDefaultPaymentAccounts(wechatAccountId, alipayAccountId)
+        _toastMessage.tryEmit("微信/支付宝默认扣款账户已更新")
     }
 
     // --- Recurring Bills ---
@@ -954,20 +960,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        val wealthIds = setOf("acc-yuebao", "acc-lingqiantong")
-        val wealthItems = items.filter { it.account.type == AccountType.INVESTMENT || it.account.id in wealthIds }
+        // Keep 零钱通 & 余额宝 inside dailyAccounts (liquid spendable money!) while preserving yield update actions
         val dailyItems = items.filter {
-            it.account.id !in wealthIds &&
-                it.account.type in setOf(AccountType.WECHAT, AccountType.ALIPAY, AccountType.CASH, AccountType.OTHER)
+            it.account.type in setOf(AccountType.WECHAT, AccountType.ALIPAY, AccountType.CASH, AccountType.OTHER)
         }
+        val bankItems = items.filter { it.account.type == AccountType.DEBIT_CARD }
+        val wealthItems = items.filter { it.account.type == AccountType.INVESTMENT }
+        val liquidCash = (dailyItems + bankItems)
+            .filter { it.account.includeInNetWorth && it.balanceCents > 0L }
+            .sumOf { it.balanceCents }
 
         return WalletSummaryState(
             totalAssetsCents = assets,
             totalLiabilitiesCents = liabilities,
             netWorthCents = assets - liabilities,
+            liquidCashCents = liquidCash,
             dailyAccounts = dailyItems,
             wealthAccounts = wealthItems,
-            bankAccounts = items.filter { it.account.type == AccountType.DEBIT_CARD },
+            bankAccounts = bankItems,
             creditAccounts = items.filter { it.account.type == AccountType.CREDIT_CARD },
             fundTotalMarketValueCents = fundMarketValue,
             fundTotalCostCents = fundCost,

@@ -378,13 +378,16 @@ class LedgerRepository(
                     else -> "cat-other-exp"
                 }.takeIf { id -> activeCategories.any { it.id == id } } ?: activeCategories.firstOrNull()?.id
 
+                val cfgNow = prefs.config.value
                 val classification = ruleEngine.classify(
                     bill = parsed,
                     rawText = "$rawTitle $rawContent",
                     rules = activeRules,
                     accounts = accounts,
                     fallbackCategoryId = fallbackCategoryId,
-                    autoRecordEnabled = autoConfirmImport || prefs.config.value.autoRecordEnabled
+                    autoRecordEnabled = autoConfirmImport || cfgNow.autoRecordEnabled,
+                    defaultWeChatAccountId = cfgNow.defaultWeChatAccountId,
+                    defaultAlipayAccountId = cfgNow.defaultAlipayAccountId
                 )
 
                 val refundTargetId = if (parsed.isRefund) {

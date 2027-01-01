@@ -31,7 +31,9 @@ class RuleEngine(
         rules: List<CategoryRule>,
         accounts: List<Account>,
         fallbackCategoryId: String?,
-        autoRecordEnabled: Boolean = true
+        autoRecordEnabled: Boolean = true,
+        defaultWeChatAccountId: String? = null,
+        defaultAlipayAccountId: String? = null
     ): ClassificationResult {
         val activeRules = rules
             .filter { it.enabled && it.deletedAt == null }
@@ -41,7 +43,7 @@ class RuleEngine(
         val matchedRule = activeRules.firstOrNull { rule -> matches(rule, bill, haystack) }
 
         val resolvedAccountId = matchedRule?.targetAccountId
-            ?: resolveAccountId(bill, accounts)
+            ?: resolveAccountId(bill, accounts, defaultWeChatAccountId, defaultAlipayAccountId)
 
         val resolvedTargetAccountId = if (bill.type == TransactionType.TRANSFER) {
             resolveAccountByHint(bill.targetAccountHint, null, accounts)
@@ -74,16 +76,28 @@ class RuleEngine(
         )
     }
 
-    fun resolveAccountId(bill: ParsedBill, accounts: List<Account>): String? {
+    fun resolveAccountId(
+        bill: ParsedBill,
+        accounts: List<Account>,
+        defaultWeChatAccountId: String? = null,
+        defaultAlipayAccountId: String? = null
+    ): String? {
         val active = accounts.filter { it.deletedAt == null }
+        // 1. Explicit bank card last4 from SMS or notification
         if (bill.cardLast4 != null) {
             active.firstOrNull { it.cardLast4 == bill.cardLast4 }?.let { return it.id }
         }
+        // 2. Explicit funding channel hint mentioned in notification text (花呗 / 余额宝 / 零钱通 / bank name)
         resolveAccountByHint(bill.accountHint, bill.bankName, active)?.let { return it }
 
+        // 3. User-configured default payment account for WeChat / Alipay (supports 零钱通 / 余额宝 / 花呗 / any bank card!)
         return when (bill.source) {
-            CaptureSource.WECHAT_NOTIFICATION -> active.firstOrNull { it.type == AccountType.WECHAT }?.id
-            CaptureSource.ALIPAY_NOTIFICATION -> active.firstOrNull { it.type == AccountType.ALIPAY }?.id
+            CaptureSource.WECHAT_NOTIFICATION ->
+                active.firstOrNull { it.id == defaultWeChatAccountId }?.id
+                    ?: active.firstOrNull { it.id == "acc-wechat" || it.type == AccountType.WECHAT }?.id
+            CaptureSource.ALIPAY_NOTIFICATION ->
+                active.firstOrNull { it.id == defaultAlipayAccountId }?.id
+                    ?: active.firstOrNull { it.id == "acc-alipay" || it.type == AccountType.ALIPAY }?.id
             CaptureSource.BANK_SMS, CaptureSource.BANK_APP_NOTIFICATION ->
                 active.firstOrNull { it.type == AccountType.DEBIT_CARD || it.type == AccountType.CREDIT_CARD }?.id
             else -> active.firstOrNull()?.id

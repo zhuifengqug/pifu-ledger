@@ -90,14 +90,24 @@ class WeChatNotificationParser : BillParser {
         val cardLast4 = ParserUtils.extractCardLast4(full)
         val (accountHint, targetAccountHint) = when {
             isWealthYield -> (if (full.contains("零钱通")) "零钱通" else "基金账户") to null
-            isFundBuy -> (if (cardLast4 != null) "银行卡($cardLast4)" else "微信零钱") to "基金账户"
+            isFundBuy -> (if (cardLast4 != null) "银行卡($cardLast4)" else null) to "基金账户"
             isFundRedeem -> "基金账户" to (if (cardLast4 != null) "银行卡($cardLast4)" else "微信零钱")
             isLingqiantongIn -> (if (cardLast4 != null) "银行卡($cardLast4)" else "微信零钱") to "零钱通"
             isLingqiantongOut -> "零钱通" to (if (cardLast4 != null) "银行卡($cardLast4)" else "微信零钱")
             isWithdraw -> "微信零钱" to (if (cardLast4 != null) "银行卡($cardLast4)" else "银行卡")
             isRecharge -> (if (cardLast4 != null) "银行卡($cardLast4)" else "银行卡") to "微信零钱"
             isCreditRepay -> "微信零钱" to (if (cardLast4 != null) "银行卡($cardLast4)" else "信用卡")
-            else -> (if (cardLast4 != null) "银行卡($cardLast4)" else "微信零钱") to null
+            else -> {
+                // Only set explicit accountHint when notification actually names the funding channel;
+                // otherwise leave null so RuleEngine applies the user's configured WeChat default account!
+                val explicit = when {
+                    cardLast4 != null -> "银行卡($cardLast4)"
+                    full.contains("零钱通") -> "零钱通"
+                    full.contains("零钱") -> "微信零钱"
+                    else -> null
+                }
+                explicit to null
+            }
         }
 
         val merchant = merchantPatterns.firstNotNullOfOrNull { it.find(full)?.groupValues?.getOrNull(1) }

@@ -92,11 +92,14 @@ fun WalletScreen(
     fundHoldings: List<FundHolding>,
     fundSearchResults: List<FundSearchItem>,
     isRefreshingFunds: Boolean,
+    defaultWeChatAccountId: String,
+    defaultAlipayAccountId: String,
     hideAmounts: Boolean,
     onSaveAccount: (Account) -> Unit,
     onDeleteAccount: (String) -> Unit,
     onCalibrateBalance: (String, Long, Boolean) -> Unit,
     onCreateTransfer: (String, String, Long, String) -> Unit,
+    onUpdateDefaultPaymentAccounts: (String, String) -> Unit,
     onSaveRecurringBill: (RecurringBill) -> Unit,
     onDeleteRecurringBill: (String) -> Unit,
     onRecordRecurringNow: (String) -> Unit,
@@ -119,6 +122,7 @@ fun WalletScreen(
     var showTransferDialog by remember { mutableStateOf(false) }
     var transferPresetToId by remember { mutableStateOf<String?>(null) }
     var calibratingAccount by remember { mutableStateOf<Pair<AccountBalanceItem, Boolean>?>(null) } // item to defaultRecordAsPnl
+    var showDefaultPayDialog by remember { mutableStateOf(false) }
 
     var showAddFund by remember { mutableStateOf(false) }
     var selectedFundDetail by remember { mutableStateOf<FundHolding?>(null) }
@@ -184,9 +188,15 @@ fun WalletScreen(
                             color = MaterialTheme.colorScheme.onSurface,
                             splitDecimals = true
                         )
-                        if (walletSummary.fundTotalMarketValueCents > 0L && !hideAmounts) {
+                        if (!hideAmounts) {
+                            val subInfo = buildString {
+                                append("随时可花活钱 ${MoneyFormat.formatYuan(walletSummary.liquidCashCents)}")
+                                if (walletSummary.fundTotalMarketValueCents > 0L) {
+                                    append(" · 基金市值 ${MoneyFormat.formatYuan(walletSummary.fundTotalMarketValueCents)}")
+                                }
+                            }
                             Text(
-                                text = "已含基金持仓市值 ${MoneyFormat.formatYuan(walletSummary.fundTotalMarketValueCents)}",
+                                text = subInfo,
                                 style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -242,40 +252,53 @@ fun WalletScreen(
                                 Text("添加账户")
                             }
                         }
-                    }
-                }
-
-                // Daily Wallets
-                if (walletSummary.dailyAccounts.isNotEmpty()) {
-                    item(key = "group-daily") {
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            SectionHeader("日常钱包")
-                            AccountGroupCard(
-                                items = walletSummary.dailyAccounts,
-                                hideAmounts = hideAmounts,
-                                onClickItem = { selectedAccountDetail = it },
-                                onQuickAction = { calibratingAccount = it to false },
-                                quickActionLabel = "校准"
+                        Spacer(Modifier.height(10.dp))
+                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant)
+                        Spacer(Modifier.height(8.dp))
+                        val wxDefaultName = accounts.firstOrNull { it.id == defaultWeChatAccountId }?.name ?: "微信零钱"
+                        val aliDefaultName = accounts.firstOrNull { it.id == defaultAlipayAccountId }?.name ?: "支付宝"
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { showDefaultPayDialog = true }
+                                .padding(vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "默认扣款：微信→$wxDefaultName · 支付宝→$aliDefaultName",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "修改",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
                             )
                         }
                     }
                 }
 
-                // Wealth & Investment Accounts (Yu'ebao / Lingqiantong / Investment)
-                if (walletSummary.wealthAccounts.isNotEmpty()) {
-                    item(key = "group-wealth") {
+                // Daily Liquid Wallets (including 零钱通 & 余额宝 — immediately spendable AND yield-bearing!)
+                if (walletSummary.dailyAccounts.isNotEmpty()) {
+                    val yieldAccIds = setOf("acc-yuebao", "acc-lingqiantong")
+                    item(key = "group-daily") {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            SectionHeader(
-                                title = "理财与收益账户（余额宝 / 零钱通 / 基金）",
-                                actionLabel = "看基金持仓 →",
-                                onAction = { segment = 1 }
-                            )
+                            SectionHeader("日常活期钱包（随时可花）")
                             AccountGroupCard(
-                                items = walletSummary.wealthAccounts,
+                                items = walletSummary.dailyAccounts,
                                 hideAmounts = hideAmounts,
                                 onClickItem = { selectedAccountDetail = it },
-                                onQuickAction = { calibratingAccount = it to true },
-                                quickActionLabel = "更新市值"
+                                onQuickAction = { item ->
+                                    calibratingAccount = item to (item.account.id in yieldAccIds)
+                                },
+                                quickActionLabelProvider = { item ->
+                                    if (item.account.id in yieldAccIds) "记收益/校准" else "校准"
+                                }
                             )
                         }
                     }
@@ -285,13 +308,33 @@ fun WalletScreen(
                 if (walletSummary.bankAccounts.isNotEmpty()) {
                     item(key = "group-bank") {
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            SectionHeader("储蓄卡")
+                            SectionHeader("储蓄卡（微信/支付宝可直接绑定扣款）")
                             AccountGroupCard(
                                 items = walletSummary.bankAccounts,
                                 hideAmounts = hideAmounts,
                                 onClickItem = { selectedAccountDetail = it },
                                 onQuickAction = { calibratingAccount = it to false },
-                                quickActionLabel = "校准"
+                                quickActionLabelProvider = { "校准" }
+                            )
+                        }
+                    }
+                }
+
+                // Investment Accounts (Fund / Other investments)
+                if (walletSummary.wealthAccounts.isNotEmpty()) {
+                    item(key = "group-wealth") {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SectionHeader(
+                                title = "中长期理财账户",
+                                actionLabel = "看基金持仓 →",
+                                onAction = { segment = 1 }
+                            )
+                            AccountGroupCard(
+                                items = walletSummary.wealthAccounts,
+                                hideAmounts = hideAmounts,
+                                onClickItem = { selectedAccountDetail = it },
+                                onQuickAction = { calibratingAccount = it to true },
+                                quickActionLabelProvider = { "更新市值" }
                             )
                         }
                     }
@@ -310,7 +353,7 @@ fun WalletScreen(
                                     transferPresetToId = item.account.id
                                     showTransferDialog = true
                                 },
-                                quickActionLabel = "去还款"
+                                quickActionLabelProvider = { "去还款" }
                             )
                         }
                     }
@@ -797,6 +840,19 @@ fun WalletScreen(
         )
     }
 
+    if (showDefaultPayDialog) {
+        DefaultPaymentAccountDialog(
+            accounts = accounts.filter { it.type != AccountType.INVESTMENT },
+            currentWeChatId = defaultWeChatAccountId,
+            currentAlipayId = defaultAlipayAccountId,
+            onDismiss = { showDefaultPayDialog = false },
+            onSave = { wx, ali ->
+                onUpdateDefaultPaymentAccounts(wx, ali)
+                showDefaultPayDialog = false
+            }
+        )
+    }
+
     if (showTransferDialog) {
         TransferDialog(
             accounts = accounts,
@@ -904,7 +960,7 @@ private fun AccountGroupCard(
     hideAmounts: Boolean,
     onClickItem: (AccountBalanceItem) -> Unit,
     onQuickAction: (AccountBalanceItem) -> Unit,
-    quickActionLabel: String
+    quickActionLabelProvider: (AccountBalanceItem) -> String
 ) {
     MinimalCard(contentPadding = 0.dp) {
         items.forEachIndexed { idx, item ->
@@ -951,7 +1007,7 @@ private fun AccountGroupCard(
                             color = if (item.balanceCents < 0L) ExpenseRed else MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = quickActionLabel,
+                            text = quickActionLabelProvider(item),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
@@ -1584,6 +1640,49 @@ private fun AccountEditDialog(
                 TextButton(onClick = onDismiss) { Text("取消") }
             }
         }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun DefaultPaymentAccountDialog(
+    accounts: List<Account>,
+    currentWeChatId: String,
+    currentAlipayId: String,
+    onDismiss: () -> Unit,
+    onSave: (String, String) -> Unit
+) {
+    var wxId by remember { mutableStateOf(currentWeChatId) }
+    var aliId by remember { mutableStateOf(currentAlipayId) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("微信 / 支付宝默认扣款账户") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "当微信/支付宝小额通知未写明渠道、且银行未发短信时，自动从你选定的默认账户扣款（收到银行短信时仍会自动改扣对应尾号银行卡）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text("微信默认扣款账户", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    accounts.forEach { acc ->
+                        FilterChip(selected = wxId == acc.id, onClick = { wxId = acc.id }, label = { Text(acc.name) })
+                    }
+                }
+                Text("支付宝默认扣款账户", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    accounts.forEach { acc ->
+                        FilterChip(selected = aliId == acc.id, onClick = { aliId = acc.id }, label = { Text(acc.name) })
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSave(wxId, aliId) }) { Text("保存") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
 }
 

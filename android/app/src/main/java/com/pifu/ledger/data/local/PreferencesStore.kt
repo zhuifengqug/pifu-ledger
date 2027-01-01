@@ -25,7 +25,9 @@ data class SyncConfig(
     val aiBaseUrl: String,
     val aiApiKey: String,
     val aiModel: String,
-    val aiAutoClassifyFallback: Boolean
+    val aiAutoClassifyFallback: Boolean,
+    val defaultWeChatAccountId: String,
+    val defaultAlipayAccountId: String
 ) {
     fun toAiConfig(): AiConfig = AiConfig(
         baseUrl = aiBaseUrl,
@@ -67,7 +69,9 @@ class PreferencesStore(context: Context) {
             aiApiKey = prefs.getString(KEY_AI_API_KEY, "") ?: "",
             aiModel = prefs.getString(KEY_AI_MODEL, BuildConfig.DEFAULT_AI_MODEL)
                 ?: BuildConfig.DEFAULT_AI_MODEL,
-            aiAutoClassifyFallback = prefs.getBoolean(KEY_AI_AUTO_CLASSIFY, true)
+            aiAutoClassifyFallback = prefs.getBoolean(KEY_AI_AUTO_CLASSIFY, true),
+            defaultWeChatAccountId = prefs.getString(KEY_DEFAULT_WECHAT_ACC, "acc-wechat") ?: "acc-wechat",
+            defaultAlipayAccountId = prefs.getString(KEY_DEFAULT_ALIPAY_ACC, "acc-alipay") ?: "acc-alipay"
         )
     }
 
@@ -131,6 +135,14 @@ class PreferencesStore(context: Context) {
         _config.value = readConfig()
     }
 
+    fun updateDefaultPaymentAccounts(wechatAccountId: String, alipayAccountId: String) {
+        prefs.edit()
+            .putString(KEY_DEFAULT_WECHAT_ACC, wechatAccountId)
+            .putString(KEY_DEFAULT_ALIPAY_ACC, alipayAccountId)
+            .apply()
+        _config.value = readConfig()
+    }
+
     companion object {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_API_TOKEN = "api_token"
@@ -149,5 +161,7 @@ class PreferencesStore(context: Context) {
         private const val KEY_AI_API_KEY = "ai_api_key"
         private const val KEY_AI_MODEL = "ai_model"
         private const val KEY_AI_AUTO_CLASSIFY = "ai_auto_classify_fallback"
+        private const val KEY_DEFAULT_WECHAT_ACC = "default_wechat_account_id"
+        private const val KEY_DEFAULT_ALIPAY_ACC = "default_alipay_account_id"
     }
 }

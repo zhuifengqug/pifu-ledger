@@ -104,11 +104,14 @@ class AlipayNotificationParser : BillParser {
             isWithdraw -> "支付宝" to (if (cardLast4 != null) "银行卡($cardLast4)" else "银行卡")
             isCreditRepay -> "支付宝" to (if (cardLast4 != null) "银行卡($cardLast4)" else "信用卡")
             else -> {
+                // Only set explicit accountHint when notification actually names the funding channel;
+                // otherwise leave null so RuleEngine applies the user's configured Alipay default account!
                 val src = when {
                     cardLast4 != null -> "银行卡($cardLast4)"
                     full.contains("花呗") -> "花呗"
                     full.contains("余额宝") -> "余额宝"
-                    else -> "支付宝"
+                    full.contains("支付宝余额") || full.contains("账户余额") -> "支付宝"
+                    else -> null
                 }
                 src to null
             }
